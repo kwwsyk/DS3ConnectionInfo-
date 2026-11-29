@@ -163,6 +163,10 @@ namespace DS3ConnectionInfo
             { "Description16", new[] { "Dexterity: locally synchronized character data.", "敏捷：读取本地同步的角色数据。" } },
             { "Description17", new[] { "Intelligence: locally synchronized character data.", "智力：读取本地同步的角色数据。" } },
             { "Description18", new[] { "Faith: locally synchronized character data.", "信仰：读取本地同步的角色数据。" } },
+            { "SharedGame", new[] { "Family Sharing", "家庭共享" } },
+            { "DS3Hours", new[] { "DS3 Playtime", "魂3游戏时长" } },
+            { "Description20", new[] { "Optional Steam Web API sharing status. — disabled; ? unavailable.", "可选 Steam Web API 共享状态。— 未启用；? 无法获取。" } },
+            { "Description21", new[] { "Optional public DS3 playtime in hours. — disabled; ? unavailable.", "可选公开魂3累计游戏时长（小时）。— 未启用；? 无法获取。" } },
             { "Description19", new[] { "Current HP / effective maximum HP. Unavailable data is shown as —.", "角色当前血量 / 当前有效最大生命值；未加载时显示 —。" } },
         };
         private static readonly Dictionary<System.Windows.Media.Color?, string> chineseColors = CreateChineseColors();
