@@ -53,6 +53,9 @@ namespace DS3ConnectionInfo
             (CharSlot == "") ? Settings.Default.ConnectingColor : "#FFFFFFFF"));
         public SolidColorBrush TeamColor => new SolidColorBrush((Color)ColorConverter.ConvertFromString(Team.GetTeamFromId(TeamId).Color));
 
+        public string SharedGame => OptionalSteamInfo.Get(SteamId64, true);
+        public string DS3Hours => OptionalSteamInfo.Get(SteamId64, false);
+
         public string OverlayName => GetOverlayName();
         private string GetOverlayName()
         {
@@ -181,7 +184,91 @@ namespace DS3ConnectionInfo
                     activePlayers[id] = new Player(id);
                 
                 activePlayers[id].UpdateNetInfo(session);
+                OptionalSteamInfo.Request(id.m_SteamID);
             }
+        }
+    }
+
+    // Optional web queries. No credentials are embedded in the application.
+    internal static class OptionalSteamInfo
+    {
+        private sealed class Entry
+        {
+            public string Shared = "…";
+            public string Hours = "…";
+            public DateTime RetryAfter;
+            public bool Busy;
+        }
+        private static readonly object Gate = new object();
+        private static readonly Dictionary<ulong, Entry> Cache = new Dictionary<ulong, Entry>();
+        private static readonly System.Net.Http.HttpClient Http = new System.Net.Http.HttpClient { Timeout = TimeSpan.FromSeconds(5) };
+        private static readonly System.Threading.SemaphoreSlim Slots = new System.Threading.SemaphoreSlim(2);
+        private static string Key => Environment.GetEnvironmentVariable("DS3_STEAM_API_KEY");
+        internal static string Get(ulong id, bool shared)
+        {
+            if (string.IsNullOrWhiteSpace(Key)) return "—";
+            lock (Gate)
+            {
+                Entry e;
+                if (!Cache.TryGetValue(id, out e)) return "…";
+                return shared ? e.Shared : e.Hours;
+            }
+        }
+        internal static void Request(ulong id)
+        {
+            string key = Key;
+            if (string.IsNullOrWhiteSpace(key) || id == 0) return;
+            Entry e;
+            lock (Gate)
+            {
+                if (!Cache.TryGetValue(id, out e))
+                {
+                    if (Cache.Count >= 2048) return;
+                    Cache[id] = e = new Entry();
+                }
+                if (e.Busy || DateTime.UtcNow < e.RetryAfter) return;
+                e.Busy = true;
+            }
+            _ = Task.Run(async () =>
+            {
+                string shared = null, hours = null;
+                await Slots.WaitAsync().ConfigureAwait(false);
+                try
+                {
+                    string args = "?key=" + Uri.EscapeDataString(key.Trim()) + "&steamid=" + id.ToString(CultureInfo.InvariantCulture);
+                    try
+                    {
+                        var json = Newtonsoft.Json.Linq.JObject.Parse(await Http.GetStringAsync("https://api.steampowered.com/IPlayerService/IsPlayingSharedGame/v0001/" + args + "&appid_playing=374320&format=json").ConfigureAwait(false));
+                        ulong lender;
+                        if (ulong.TryParse((string)json.SelectToken("response.lender_steamid"), out lender))
+                            shared = lender == 0 ? "No / 否" : "Yes / 是";
+                    }
+                    catch (Exception) { }
+                    try
+                    {
+                        var json = Newtonsoft.Json.Linq.JObject.Parse(await Http.GetStringAsync("https://api.steampowered.com/IPlayerService/GetOwnedGames/v0001/" + args + "&include_played_free_games=1&appids_filter%5B0%5D=374320&format=json").ConfigureAwait(false));
+                        var games = json.SelectToken("response.games") as Newtonsoft.Json.Linq.JArray;
+                        if (games != null) foreach (var game in games)
+                        {
+                            int minutes;
+                            if ((int?)game["appid"] == 374320 && int.TryParse((string)game["playtime_forever"], out minutes) && minutes >= 0)
+                                hours = (minutes / 60.0).ToString("0.0", CultureInfo.InvariantCulture) + " h";
+                        }
+                    }
+                    catch (Exception) { }
+                }
+                finally
+                {
+                    Slots.Release();
+                    lock (Gate)
+                    {
+                        e.Shared = shared ?? (e.Shared == "…" ? "?" : e.Shared);
+                        e.Hours = hours ?? (e.Hours == "…" ? "?" : e.Hours);
+                        e.RetryAfter = DateTime.UtcNow.AddMinutes(shared != null && hours != null ? 30 : 5);
+                        e.Busy = false;
+                    }
+                }
+            });
         }
     }
 }
