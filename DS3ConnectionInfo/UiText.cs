@@ -165,7 +165,9 @@ namespace DS3ConnectionInfo
             { "Description18", new[] { "Faith: locally synchronized character data.", "信仰：读取本地同步的角色数据。" } },
             { "SharedGame", new[] { "Family Sharing", "家庭共享" } },
             { "DS3Hours", new[] { "DS3 Playtime", "魂3游戏时长" } },
-            { "Description20", new[] { "Optional Steam Web API sharing status. — disabled; ? unavailable.", "可选 Steam Web API 共享状态。— 未启用；? 无法获取。" } },
+            { "SharingYes", new[] { "Yes", "是" } },
+            { "SharingNo", new[] { "No", "否" } },
+            { "Description20", new[] { "Family sharing status from successful Steamworks auth callbacks. ? means no valid result yet. No API key required.", "通过成功的 Steamworks 身份认证回调判断家庭共享。? 表示尚无有效结果；无需 API Key。" } },
             { "Description21", new[] { "Optional public DS3 playtime in hours. — disabled; ? unavailable.", "可选公开魂3累计游戏时长（小时）。— 未启用；? 无法获取。" } },
             { "Description19", new[] { "Current HP / effective maximum HP. Unavailable data is shown as —.", "角色当前血量 / 当前有效最大生命值；未加载时显示 —。" } },
         };
