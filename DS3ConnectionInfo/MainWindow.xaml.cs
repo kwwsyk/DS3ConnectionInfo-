@@ -32,6 +32,8 @@ namespace DS3ConnectionInfo
         private DispatcherTimer gameStartTimer, updateTimer, pingFilterTimer;
         private ObservableCollection<Player> playerData;
         private OverlayWindow overlay;
+        private Callback<ValidateAuthTicketResponse_t> authCallback;
+        private bool steamInitialized;
         //private StreamWriter logWriter;
 
         private bool reoSpamming = false;
@@ -138,6 +140,7 @@ namespace DS3ConnectionInfo
 
         private void UpdateTimer_Tick(object sender, EventArgs e)
         {
+            SteamAPI.RunCallbacks();
             Player.UpdatePlayerList();
             Player.UpdateInGameInfo();
             foreach (Player player in Player.ActivePlayers()) ConnectionLog.Observe(player);
@@ -241,6 +244,7 @@ namespace DS3ConnectionInfo
             gameStartTimer.Stop();
             updateTimer.Stop();
             pingFilterTimer.Stop();
+            StopSteam();
             overlay.Close();
             if (startServices)
             {
@@ -263,7 +267,11 @@ namespace DS3ConnectionInfo
                 {
                     MessageBox.Show(UiText.Current["SteamInit"], UiText.Current["SteamError"], MessageBoxButton.OK, MessageBoxImage.Error);
                     Close();
+                    return;
                 }
+                steamInitialized = true;
+                Player.ResetAuthInfo();
+                authCallback = Callback<ValidateAuthTicketResponse_t>.Create(Player.OnAuthTicketResponse);
 
                 if (Settings.Default.UseHotkeys && !HotkeyManager.Enable())
                     MessageBox.Show(UiText.Current["KeyboardInit"], UiText.Current["WindowsError"], MessageBoxButton.OK, MessageBoxImage.Error);
@@ -302,12 +310,27 @@ namespace DS3ConnectionInfo
             else DS3Interop.ApplyEffect(effect);
         }
 
+        private void StopSteam()
+        {
+            if (authCallback != null)
+            {
+                authCallback.Dispose();
+                authCallback = null;
+            }
+            Player.ResetAuthInfo();
+            if (steamInitialized)
+            {
+                steamInitialized = false;
+                SteamAPI.Shutdown();
+            }
+        }
+
         private void DarkSouls_HasExited(object sender, EventArgs e)
         {
             this.Invoke(() =>
             {
                 updateTimer.Stop();
-                SteamAPI.Shutdown();
+                StopSteam();
                 Close();
             });
         }
