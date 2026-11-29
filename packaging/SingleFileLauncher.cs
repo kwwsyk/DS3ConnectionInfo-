@@ -65,7 +65,7 @@ namespace DS3ConnectionInfo.SingleFile
                 var startInfo = new ProcessStartInfo
                 {
                     FileName = Path.Combine(extractionRoot, InnerExecutable),
-                    Arguments = JoinArguments(args),
+                    Arguments = JoinArguments(args) + " " + QuoteArgument("--log-root=" + AppDomain.CurrentDomain.BaseDirectory),
                     WorkingDirectory = extractionRoot,
                     UseShellExecute = true
                 };
