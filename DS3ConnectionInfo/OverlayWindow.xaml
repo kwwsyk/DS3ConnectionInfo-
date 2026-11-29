@@ -312,6 +312,34 @@
                         </DataTemplate>
                     </DataGridTemplateColumn.CellTemplate>
                 </DataGridTemplateColumn>
+                <DataGridTemplateColumn Header="{Binding [SharedGame], Source={x:Static local:UiText.Current}, Mode=OneWay}">
+                    <DataGridTemplateColumn.CellTemplate>
+                        <DataTemplate>
+                            <local:OverlayTextBlock Text="{Binding SharedGame, TargetNullValue=—}" Style="{StaticResource defaultStyle}" TextAlignment="Right" >
+                                <local:OverlayTextBlock.Fill>
+                                    <MultiBinding Converter="{StaticResource FieldColorConverter}" ConverterParameter="20">
+                                        <Binding Source="{x:Static local:Settings.Default}" Path="OverlayColumnColors" />
+                                        <Binding Source="{x:Static local:Settings.Default}" Path="TextColor" />
+                                    </MultiBinding>
+                                </local:OverlayTextBlock.Fill>
+                            </local:OverlayTextBlock>
+                        </DataTemplate>
+                    </DataGridTemplateColumn.CellTemplate>
+                </DataGridTemplateColumn>
+                <DataGridTemplateColumn Header="{Binding [DS3Hours], Source={x:Static local:UiText.Current}, Mode=OneWay}">
+                    <DataGridTemplateColumn.CellTemplate>
+                        <DataTemplate>
+                            <local:OverlayTextBlock Text="{Binding DS3Hours, TargetNullValue=—}" Style="{StaticResource defaultStyle}" TextAlignment="Right" >
+                                <local:OverlayTextBlock.Fill>
+                                    <MultiBinding Converter="{StaticResource FieldColorConverter}" ConverterParameter="21">
+                                        <Binding Source="{x:Static local:Settings.Default}" Path="OverlayColumnColors" />
+                                        <Binding Source="{x:Static local:Settings.Default}" Path="TextColor" />
+                                    </MultiBinding>
+                                </local:OverlayTextBlock.Fill>
+                            </local:OverlayTextBlock>
+                        </DataTemplate>
+                    </DataGridTemplateColumn.CellTemplate>
+                </DataGridTemplateColumn>
             </DataGrid.Columns>
         </DataGrid>
     </StackPanel>
