@@ -20,6 +20,34 @@ namespace DS3ConnectionInfo
         private static Dictionary<CSteamID, Player> activePlayers = new Dictionary<CSteamID, Player>();
 
         private P2PSessionState_t sessionState;
+        private ulong? licenseOwner;
+        // Callbacks and player polling run on the WPF dispatcher thread.
+        private static readonly Dictionary<CSteamID, KeyValuePair<DateTime, ulong>> pendingOwners =
+            new Dictionary<CSteamID, KeyValuePair<DateTime, ulong>>();
+        private static readonly TimeSpan PendingOwnerLifetime = TimeSpan.FromSeconds(15);
+
+        internal static void OnAuthTicketResponse(ValidateAuthTicketResponse_t response)
+        {
+            if (response.m_eAuthSessionResponse != EAuthSessionResponse.k_EAuthSessionResponseOK)
+            {
+                // Cancellation/failure is not evidence of a different owner.
+                pendingOwners.Remove(response.m_SteamID);
+                return;
+            }
+            ulong owner = response.m_OwnerSteamID.m_SteamID;
+            if (owner == 0 || response.m_SteamID.m_SteamID == 0) return;
+            Player player;
+            if (activePlayers.TryGetValue(response.m_SteamID, out player))
+                player.licenseOwner = owner;
+            else
+                pendingOwners[response.m_SteamID] = new KeyValuePair<DateTime, ulong>(DateTime.UtcNow, owner);
+        }
+
+        internal static void ResetAuthInfo()
+        {
+            pendingOwners.Clear();
+            foreach (Player player in activePlayers.Values) player.licenseOwner = null;
+        }
 
         public CSteamID SteamID { get; private set; }
         public string SteamName { get; private set; }
@@ -58,8 +86,10 @@ namespace DS3ConnectionInfo
         internal string LogRemoteAddress => sessionState.m_nRemoteIP == 0 ? null :
             new IPAddress(BitConverter.GetBytes(sessionState.m_nRemoteIP).Reverse().ToArray()).ToString();
 
-        public string SharedGame => OptionalSteamInfo.Get(SteamId64, true);
-        public string DS3Hours => OptionalSteamInfo.Get(SteamId64, false);
+        public string SharedGame => !licenseOwner.HasValue ? "?" :
+            licenseOwner.Value == SteamId64 ? UiText.Current["SharingNo"] : UiText.Current["SharingYes"];
+        public ulong? LicenseOwnerSteamId => licenseOwner;
+        public string DS3Hours => OptionalSteamInfo.Get(SteamId64);
 
         public string OverlayName => GetOverlayName();
         private string GetOverlayName()
@@ -93,6 +123,13 @@ namespace DS3ConnectionInfo
         {
             SteamID = steamID;
             SteamName = SteamFriends.GetFriendPersonaName(steamID);
+            KeyValuePair<DateTime, ulong> pending;
+            if (pendingOwners.TryGetValue(steamID, out pending))
+            {
+                if (DateTime.UtcNow - pending.Key <= PendingOwnerLifetime)
+                    licenseOwner = pending.Value;
+                pendingOwners.Remove(steamID);
+            }
 
             NetId = 0;
             sessionState = new P2PSessionState_t();
@@ -170,6 +207,9 @@ namespace DS3ConnectionInfo
             // There's probably a better way to get all current active P2P connections,
             // but I couldn't find one. The SessionInfo pointers are not reliable as 
             // players can spoof their Steam ID there.
+            var now = DateTime.UtcNow;
+            foreach (var id in pendingOwners.Where(pair => now - pair.Value.Key > PendingOwnerLifetime).Select(pair => pair.Key).ToList())
+                pendingOwners.Remove(id);
             int cnt = SteamFriends.GetCoplayFriendCount();
             for (int i = 0; i < cnt; i++)
             {
@@ -183,6 +223,7 @@ namespace DS3ConnectionInfo
                         ConnectionLog.Depart(id.m_SteamID);
                         ETWPingMonitor.Unregister(activePlayers[id].NetId);
                         activePlayers.Remove(id);
+                        pendingOwners.Remove(id);
                     }
                     continue;
                 }
@@ -200,7 +241,6 @@ namespace DS3ConnectionInfo
     {
         private sealed class Entry
         {
-            public string Shared = "…";
             public string Hours = "…";
             public DateTime RetryAfter;
             public bool Busy;
@@ -210,14 +250,14 @@ namespace DS3ConnectionInfo
         private static readonly System.Net.Http.HttpClient Http = new System.Net.Http.HttpClient { Timeout = TimeSpan.FromSeconds(5) };
         private static readonly System.Threading.SemaphoreSlim Slots = new System.Threading.SemaphoreSlim(2);
         private static string Key => Environment.GetEnvironmentVariable("DS3_STEAM_API_KEY");
-        internal static string Get(ulong id, bool shared)
+        internal static string Get(ulong id)
         {
             if (string.IsNullOrWhiteSpace(Key)) return "—";
             lock (Gate)
             {
                 Entry e;
                 if (!Cache.TryGetValue(id, out e)) return "…";
-                return shared ? e.Shared : e.Hours;
+                return e.Hours;
             }
         }
         internal static void Request(ulong id)
@@ -237,19 +277,11 @@ namespace DS3ConnectionInfo
             }
             _ = Task.Run(async () =>
             {
-                string shared = null, hours = null;
+                string hours = null;
                 await Slots.WaitAsync().ConfigureAwait(false);
                 try
                 {
                     string args = "?key=" + Uri.EscapeDataString(key.Trim()) + "&steamid=" + id.ToString(CultureInfo.InvariantCulture);
-                    try
-                    {
-                        var json = Newtonsoft.Json.Linq.JObject.Parse(await Http.GetStringAsync("https://api.steampowered.com/IPlayerService/IsPlayingSharedGame/v0001/" + args + "&appid_playing=374320&format=json").ConfigureAwait(false));
-                        ulong lender;
-                        if (ulong.TryParse((string)json.SelectToken("response.lender_steamid"), out lender))
-                            shared = lender == 0 ? "No / 否" : "Yes / 是";
-                    }
-                    catch (Exception) { }
                     try
                     {
                         var json = Newtonsoft.Json.Linq.JObject.Parse(await Http.GetStringAsync("https://api.steampowered.com/IPlayerService/GetOwnedGames/v0001/" + args + "&include_played_free_games=1&appids_filter%5B0%5D=374320&format=json").ConfigureAwait(false));
@@ -268,14 +300,12 @@ namespace DS3ConnectionInfo
                     Slots.Release();
                     lock (Gate)
                     {
-                        e.Shared = shared ?? (e.Shared == "…" ? "?" : e.Shared);
                         e.Hours = hours ?? (e.Hours == "…" ? "?" : e.Hours);
-                        e.RetryAfter = DateTime.UtcNow.AddMinutes(shared != null && hours != null ? 30 : 5);
+                        e.RetryAfter = DateTime.UtcNow.AddMinutes(hours != null ? 30 : 5);
                         e.Busy = false;
-                        shared = e.Shared;
                         hours = e.Hours;
                     }
-                    ConnectionLog.ApiResult(id, shared, hours);
+                    ConnectionLog.ApiResult(id, hours);
                 }
             });
         }
