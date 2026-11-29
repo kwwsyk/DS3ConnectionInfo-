@@ -151,6 +151,12 @@ namespace DS3ConnectionInfo
                 if (!session.Values.ContainsKey("延迟") && player.Ping >= 0 && !double.IsInfinity(player.Ping))
                     Add(fields, "延迟", player.Ping.ToString("0.0", CultureInfo.InvariantCulture) + " ms");
                 Add(fields, "家庭共享", player.SharedGame);
+                if (player.LicenseOwnerSteamId.HasValue && player.LicenseOwnerSteamId.Value != player.SteamId64)
+                {
+                    string owner = Id(player.LicenseOwnerSteamId.Value);
+                    Add(fields, "共享账号主Steam ID", owner);
+                    Add(fields, "共享账号主Steam链接", "https://steamcommunity.com/profiles/" + owner);
+                }
                 Add(fields, "魂3游戏时长", player.DS3Hours);
                 if (Write(id, session, now, "玩家信息更新", fields) && !string.IsNullOrEmpty(address))
                     session.Addresses.Add(address);
@@ -174,7 +180,7 @@ namespace DS3ConnectionInfo
             }
         }
 
-        internal static void ApiResult(ulong id, string sharing, string hours)
+        internal static void ApiResult(ulong id, string hours)
         {
             if (!Enabled) return;
             lock (Gate)
@@ -182,7 +188,6 @@ namespace DS3ConnectionInfo
                 Session session;
                 if (!Sessions.TryGetValue(id, out session)) return;
                 var fields = new Dictionary<string, string>();
-                Add(fields, "家庭共享", sharing);
                 Add(fields, "魂3游戏时长", hours);
                 if (fields.Count > 0) Write(id, session, DateTime.Now, "Steam信息补录", fields);
             }
