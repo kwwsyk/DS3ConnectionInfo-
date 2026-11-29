@@ -140,6 +140,7 @@ namespace DS3ConnectionInfo
         {
             Player.UpdatePlayerList();
             Player.UpdateInGameInfo();
+            foreach (Player player in Player.ActivePlayers()) ConnectionLog.Observe(player);
             playerData.Clear();
 
             foreach (Player p in Player.ActivePlayers().OrderBy(p => p.TeamAlliegance))
