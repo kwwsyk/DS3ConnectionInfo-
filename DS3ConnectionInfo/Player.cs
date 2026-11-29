@@ -53,6 +53,11 @@ namespace DS3ConnectionInfo
             (CharSlot == "") ? Settings.Default.ConnectingColor : "#FFFFFFFF"));
         public SolidColorBrush TeamColor => new SolidColorBrush((Color)ColorConverter.ConvertFromString(Team.GetTeamFromId(TeamId).Color));
 
+        internal string LogConnectionState => sessionState.m_bConnectionActive != 0 ? "active" : sessionState.m_bConnecting != 0 ? "connecting" : "inactive";
+        internal bool LogUsingRelay => sessionState.m_bUsingRelay != 0;
+        internal string LogRemoteAddress => sessionState.m_nRemoteIP == 0 ? null :
+            new IPAddress(BitConverter.GetBytes(sessionState.m_nRemoteIP).Reverse().ToArray()).ToString();
+
         public string SharedGame => OptionalSteamInfo.Get(SteamId64, true);
         public string DS3Hours => OptionalSteamInfo.Get(SteamId64, false);
 
@@ -175,6 +180,7 @@ namespace DS3ConnectionInfo
                 {
                     if (activePlayers.ContainsKey(id))
                     {
+                        ConnectionLog.Depart(id.m_SteamID);
                         ETWPingMonitor.Unregister(activePlayers[id].NetId);
                         activePlayers.Remove(id);
                     }
@@ -266,7 +272,10 @@ namespace DS3ConnectionInfo
                         e.Hours = hours ?? (e.Hours == "…" ? "?" : e.Hours);
                         e.RetryAfter = DateTime.UtcNow.AddMinutes(shared != null && hours != null ? 30 : 5);
                         e.Busy = false;
+                        shared = e.Shared;
+                        hours = e.Hours;
                     }
+                    ConnectionLog.ApiResult(id, shared, hours);
                 }
             });
         }
