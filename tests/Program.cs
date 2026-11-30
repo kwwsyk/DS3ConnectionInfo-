@@ -43,6 +43,8 @@ internal static class Program
         var stats = new byte[48];
         int[] values = {43, 18, 30, 19, 20, 35, 36};
         for (int i = 0; i < values.Length; i++) Array.Copy(BitConverter.GetBytes(values[i]), 0, stats, i * 4, 4);
+        Array.Copy(BitConverter.GetBytes(7), 0, stats, 0x1C, 4);
+        Array.Copy(BitConverter.GetBytes(21), 0, stats, 0x28, 4);
         Array.Copy(BitConverter.GetBytes(142), 0, stats, 44, 4);
         memory[0x5044] = stats;
         memory[0x70D8] = BitConverter.GetBytes(hp).Concat(BitConverter.GetBytes(maximum)).ToArray();
@@ -51,7 +53,11 @@ internal static class Program
     {
         Fixture(800, 1323); var a = PlayerAttributes.Read(0x1000, Read);
         Check(a.Level == 142 && a.Vigor == 43 && a.Attunement == 18 && a.Endurance == 30 &&
-            a.Strength == 19 && a.Dexterity == 20 && a.Intelligence == 35 && a.Faith == 36, "attribute block decoded in the intended order");
+            a.Strength == 19 && a.Dexterity == 20 && a.Intelligence == 35 && a.Faith == 36 && a.Vitality == 21 && a.Luck == 7, "attribute block decoded in the intended order");
+        Array.Copy(BitConverter.GetBytes(0), 0, memory[0x5044], 0x1C, 4);
+        Array.Copy(BitConverter.GetBytes(100), 0, memory[0x5044], 0x28, 4);
+        var invalid = PlayerAttributes.Read(0x1000, Read);
+        Check(!invalid.Luck.HasValue && !invalid.Vitality.HasValue, "invalid new stat values stay unavailable");
         Check(a.Health == "800 / 1323", "current and effective maximum HP share one live context");
         Fixture(0,1323); Check(PlayerAttributes.Read(0x1000,Read).Health == "0 / 1323", "death is zero HP, not missing data");
         Fixture(800,1323); memory.Remove(0x70D8); a=PlayerAttributes.Read(0x1000,Read);
@@ -68,12 +74,12 @@ internal static class Program
         var old=new StringCollection(); for(int i=0;i<11;i++) old.Add(i%2==0 ? "Visible":"Hidden");
         var method=columns.GetMethod("Normalize",BindingFlags.NonPublic|BindingFlags.Static);
         var migrated=(StringCollection)method.Invoke(null,new object[]{old});
-        Check(migrated.Count==20 && Enumerable.Range(0,11).All(i=>migrated[i]==old[i]) &&
-            Enumerable.Range(11,9).All(i=>migrated[i]=="Hidden"),"old preferences preserved and nine new fields hidden by default");
+        Check(migrated.Count==24 && Enumerable.Range(0,11).All(i=>migrated[i]==old[i]) &&
+            Enumerable.Range(11,13).All(i=>migrated[i]=="Hidden"),"old preferences preserved and thirteen new fields hidden by default");
         migrated[12]="Visible"; var again=(StringCollection)method.Invoke(null,new object[]{migrated});
-        Check(again[12]=="Visible" && again.Count==20,"migration preserves newly selected fields on subsequent runs");
+        Check(again[12]=="Visible" && again.Count==24,"migration preserves newly selected fields on subsequent runs");
         var empty=(StringCollection)method.Invoke(null,new object[]{null});
-        Check(empty.Count==20 && empty.Cast<string>().All(x=>x=="Hidden"),"missing preferences handled");
+        Check(empty.Count==24 && empty.Cast<string>().All(x=>x=="Hidden"),"missing preferences handled");
     }
     private static void StalePlayers()
     {
@@ -101,24 +107,24 @@ internal static class Program
         XNamespace x="http://schemas.microsoft.com/winfx/2006/xaml";
         var main=XDocument.Load(Path.Combine(root,"DS3ConnectionInfo/MainWindow.xaml"));
         var overlay=XDocument.Load(Path.Combine(root,"DS3ConnectionInfo/OverlayWindow.xaml"));
-        string[] expected={"等级","生命力","集中力","持久力","力量","敏捷","智力","信仰","当前血量 / 最大生命值"};
+        string[] expected={"等级","生命力","集中力","持久力","力量","敏捷","智力","信仰","当前血量 / 最大生命值","家庭共享","魂3游戏时长","体力","幸运"};
         var sessionCols=main.Descendants(w+"DataGrid.Columns").Single().Elements().ToArray();
         var overlayCols=overlay.Descendants(w+"DataGrid.Columns").Single().Elements().ToArray();
-        Check(sessionCols.Length==20 && overlayCols.Length==20 &&
+        Check(sessionCols.Length==24 && overlayCols.Length==24 &&
             sessionCols.Skip(11).Select(e=>ResolveText((string)e.Attribute("Header"))).SequenceEqual(expected) &&
             overlayCols.Skip(11).Select(e=>ResolveText((string)e.Attribute("Header"))).SequenceEqual(expected),"both grids append exactly the requested columns");
         foreach(var name in new[]{"cbColName","cbOColName"})
         {
             var items=main.Descendants(w+"ComboBox").Single(e=>((string)e.Attribute(x+"Name") ?? (string)e.Attribute("Name"))==name).Elements().Select(e=>ResolveText((string)e.Attribute("Content") ?? e.Value)).ToArray();
-            Check(items.Length==20 && items.Skip(11).SequenceEqual(expected),name+" uses matching column indexes");
+            Check(items.Length==24 && items.Skip(11).SequenceEqual(expected),name+" uses matching column indexes");
         }
-        Check(Settings.Default.SessColumnDescs.Count==20,"compiled field descriptions include appended fields");
+        Check(Enumerable.Range(0,24).All(i=>!string.IsNullOrWhiteSpace(UiText.Current["Description"+i])),"localized descriptions include appended fields");
     }
     private static void Render(string output)
     {
         if (Application.Current == null) {var app=new App(); app.InitializeComponent();}
         columns.GetMethod("EnsureCompatible",BindingFlags.Static|BindingFlags.NonPublic).Invoke(null,null);
-        var selected=new StringCollection(); for(int i=0;i<20;i++) selected.Add(i==0 || i==1 || i>=11 ? "Visible":"Hidden");
+        var selected=new StringCollection(); for(int i=0;i<24;i++) selected.Add(i==0 || i==1 || i>=11 ? "Visible":"Hidden");
         Settings.Default.OverlayColVisibility=selected;
         var window=new OverlayWindow();
         var grid=(DataGrid)window.FindName("dataGrid");
@@ -129,7 +135,7 @@ internal static class Program
         grid.Width=1200; // Give the off-screen viewport room to realize every selected column.
         var content=(FrameworkElement)window.Content;
         content.Measure(new Size(2400,300)); content.Arrange(new Rect(content.DesiredSize)); content.UpdateLayout();
-        Check(grid.Columns.Count==20 && content.ActualWidth>0,"compiled overlay loads and binds sample attributes");
+        Check(grid.Columns.Count==24 && content.ActualWidth>0,"compiled overlay loads and binds sample attributes");
         var bitmap=new RenderTargetBitmap((int)Math.Ceiling(content.ActualWidth),(int)Math.Ceiling(content.ActualHeight),96,96,PixelFormats.Pbgra32);
         bitmap.Render(content); var encoder=new PngBitmapEncoder();encoder.Frames.Add(BitmapFrame.Create(bitmap));
         using(var file=File.Create(output)) encoder.Save(file);
@@ -286,13 +292,13 @@ internal static class Program
             long host=MemoryManager.ReadGenericPtr<long>(handle,DS3Interop.BaseB,0x80);
             var a=DS3Interop.GetPlayerAttributes(host);
             Check(a.Level>0 && a.MaximumHp.HasValue,"production reader resolves live local character and HP");
-            Console.WriteLine($"Local: level {a.Level}; VIG {a.Vigor}; ATT {a.Attunement}; END {a.Endurance}; STR {a.Strength}; DEX {a.Dexterity}; INT {a.Intelligence}; FTH {a.Faith}; HP {a.Health}");
+            Console.WriteLine($"Local: level {a.Level}; VIG {a.Vigor}; ATT {a.Attunement}; END {a.Endurance}; VIT {a.Vitality}; LUCK {a.Luck}; STR {a.Strength}; DEX {a.Dexterity}; INT {a.Intelligence}; FTH {a.Faith}; HP {a.Health}");
             int remote=0;
             for(int slot=1;slot<=5;slot++)
             {
                 long p=DS3Interop.GetPlayerBase(slot); if(p==0)continue;
                 var b=DS3Interop.GetPlayerAttributes(p); remote++;
-                Console.WriteLine($"Remote slot {slot}: level {b.Level}; HP {b.Health}");
+                Console.WriteLine($"Remote slot {slot}: level {b.Level}; VIT {b.Vitality}; LUCK {b.Luck}; HP {b.Health}");
             }
             Console.WriteLine("Remote characters available: "+remote);
         }
