@@ -16,6 +16,7 @@ namespace DS3ConnectionInfo
     {
         private static object lockObj;
         private static Timer queryTimer;
+        private static int busy;
         private static Queue<string> ipQueue;
         private static Queue<Action<string>> actionQueue;
 
@@ -31,6 +32,7 @@ namespace DS3ConnectionInfo
         {
             string query = "http://ip-api.com/json/" + ip;
             WebRequest req = WebRequest.Create(query);
+            req.Timeout = 5000;
             HttpWebResponse resp;
 
             try
@@ -61,18 +63,23 @@ namespace DS3ConnectionInfo
 
         private static void QueryTask(object o)
         {
-            if (ipQueue.Count != 0)
+            if (Interlocked.Exchange(ref busy, 1) != 0) return;
+            try
             {
                 string ip;
                 Action<string> cb;
                 lock (lockObj)
                 {
+                    if (ipQueue.Count == 0) return;
                     ip = ipQueue.Dequeue();
                     cb = actionQueue.Dequeue();
                 }
-
-                cb(GetLocation(ip));
+                string result;
+                try { result = GetLocation(ip); }
+                catch (Exception) { result = UiText.Current["GeoError"] + "unavailable"; }
+                cb(result);
             }
+            finally { Interlocked.Exchange(ref busy, 0); }
         }
 
         public static void GetLocationAsync(string ip, Action<string> callback)
