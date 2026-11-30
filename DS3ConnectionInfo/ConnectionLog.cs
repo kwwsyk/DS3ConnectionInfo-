@@ -10,186 +10,266 @@ namespace DS3ConnectionInfo
 {
     internal static class ConnectionLog
     {
-        private sealed class Session
+        private sealed class Period
         {
-            internal readonly DateTime Start;
-            internal readonly Dictionary<string, string> Values = new Dictionary<string, string>();
-            internal readonly HashSet<string> Addresses = new HashSet<string>();
-            internal DateTime WrittenDay;
-            internal bool Open = true;
-            internal Session(DateTime start) { Start = start; }
+            internal DateTime Start;
+            internal string World;
         }
-
+        private sealed class Record
+        {
+            internal ulong Id;
+            internal Period Period;
+            internal DateTime Start;
+            internal DateTime? Connected, Joined, End;
+            internal bool Pending, Interrupted;
+            internal string Name, Hours, Slot, Character, Team, Stats, Health;
+            internal ulong? Owner;
+            internal readonly HashSet<string> Modes = new HashSet<string>();
+            internal double Ping = -1;
+        }
         private static readonly object Gate = new object();
-        private static readonly Dictionary<ulong, Session> Sessions = new Dictionary<ulong, Session>();
+        private static readonly List<Record> Records = new List<Record>();
+        private static readonly Dictionary<ulong, Record> Active = new Dictionary<ulong, Record>();
+        private static readonly Dictionary<string, string> Prefixes = new Dictionary<string, string>();
         private static readonly bool Enabled = Environment.GetEnvironmentVariable("DS3_CONNECTION_LOG") != "0";
-        private static readonly bool FullAddress = Environment.GetEnvironmentVariable("DS3_LOG_FULL_IP") != "0";
         private static readonly string Fallback = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "DS3ConnectionInfo");
         private static readonly string Preferred = GetPreferredRoot();
-        private static bool useFallback;
-        private static DateTime retryAfter;
-        private const string Separator = "============================================================";
+        private static Period current;
+        private static bool joining, dirty, useFallback;
+        private static DateTime lastSave, retryAfter;
+        private static DateTime day = DateTime.Today;
+        private static readonly HashSet<DateTime> Days = new HashSet<DateTime>();
 
         private static string GetPreferredRoot()
         {
             const string prefix = "--log-root=";
             string arg = Environment.GetCommandLineArgs().Skip(1).LastOrDefault(x => x.StartsWith(prefix, StringComparison.Ordinal));
-            if (arg != null && Path.IsPathRooted(arg.Substring(prefix.Length))) return arg.Substring(prefix.Length);
-            return AppDomain.CurrentDomain.BaseDirectory;
+            return arg != null && Path.IsPathRooted(arg.Substring(prefix.Length)) ? arg.Substring(prefix.Length) : AppDomain.CurrentDomain.BaseDirectory;
         }
-
-        private static string Time(DateTime now) => now.ToString("yyyy-MM-dd -- HH:mm:ss", CultureInfo.InvariantCulture);
+        private static string Time(DateTime t) => t.ToString("yyyy-MM-dd -- HH:mm:ss", CultureInfo.InvariantCulture);
+        private static string Clock(DateTime? t) => t.HasValue ? Time(t.Value) : "未观察到";
         private static string Id(ulong id) => id.ToString(CultureInfo.InvariantCulture);
-        private static string Clean(string value) => value == null ? null : value.Replace("\r", " ").Replace("\n", " ").Trim();
-
-        private static bool Append(string block, DateTime now)
+        private static string Valid(string s)
         {
-            if (!Enabled || now < retryAfter) return false;
-            for (int i = 0; i < 2; i++)
+            if (string.IsNullOrWhiteSpace(s) || s == "…" || s == "..." || s == "—" || s == "?" || s == "[unknown]") return null;
+            return s.Replace("\r", " ").Replace("\n", " ").Trim();
+        }
+        private static void Set(ref string field, string value)
+        {
+            value = Valid(value);
+            if (value != null && value != field) { field = value; dirty = true; }
+        }
+        private static Period NewPeriod(string world, DateTime now) => new Period { World = world, Start = now };
+
+        // Called before polling connections. Commit transitions after the current poll.
+        private static DS3Interop.NetStatus? sampled;
+        internal static void SampleWorld()
+        {
+            if (!Enabled) return;
+            lock (Gate)
             {
-                try
-                {
-                    string root = useFallback ? Fallback : Preferred;
-                    string dir = Path.Combine(root, "connection_log", now.ToString("yy.MM", CultureInfo.InvariantCulture));
-                    Directory.CreateDirectory(dir);
-                    File.AppendAllText(Path.Combine(dir, now.ToString("MM.dd", CultureInfo.InvariantCulture) + ".txt"), block + Environment.NewLine, new UTF8Encoding(false));
-                    return true;
-                }
-                catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException || ex is ArgumentException || ex is System.Security.SecurityException || ex is NotSupportedException)
-                {
-                    if (!useFallback) { useFallback = true; continue; }
-                    retryAfter = now.AddMinutes(1);
-                    Trace.TraceWarning("Connection log unavailable; will retry.");
-                    return false;
-                }
+                sampled = null;
+                try { sampled = DS3Interop.GetNetworkState(); } catch (Exception) { }
+                var now = DateTime.Now;
+                if (current == null) current = NewPeriod("未知", now);
+                if (sampled == DS3Interop.NetStatus.TryJoinSession) joining = true;
             }
-            return false;
         }
-
-        private static void Add(Dictionary<string, string> fields, string name, string value)
+        internal static void EndPoll()
         {
-            value = Clean(value);
-            if (!string.IsNullOrWhiteSpace(value) && value != "…" && value != "..." && value != "—" && value != "?" && value != "[unknown]")
-                fields[name] = value;
+            if (!Enabled) return;
+            lock (Gate)
+            {
+                var now = DateTime.Now;
+                string world = null;
+                if (sampled == DS3Interop.NetStatus.Client) world = "他人世界";
+                else if (sampled == DS3Interop.NetStatus.Host || sampled == DS3Interop.NetStatus.None) world = "自己世界";
+                if (world != null && current.World != world)
+                {
+                    var previous = current;
+                    current = NewPeriod(world, now);
+                    foreach (var r in Active.Values)
+                    {
+                        if (r.Period == previous && (previous.World == "未知" ||
+                            (world == "他人世界" && r.Pending)))
+                        {
+                            r.Period = current;
+                            r.Pending = false;
+                        }
+                    }
+                    joining = false;
+                    dirty = true;
+                }
+                if (sampled == DS3Interop.NetStatus.FailJoinSession || sampled == DS3Interop.NetStatus.Host ||
+                    sampled == DS3Interop.NetStatus.Client)
+                {
+                    joining = false;
+                    foreach (var r in Active.Values) r.Pending = false;
+                }
+                if (day != now.Date) { day = now.Date; dirty = true; }
+                if (dirty && now - lastSave >= TimeSpan.FromSeconds(5)) Save(now);
+            }
         }
-
-        private static void Add(Dictionary<string, string> fields, string name, int? value)
-        {
-            if (value.HasValue && value.Value >= 0) Add(fields, name, value.Value.ToString(CultureInfo.InvariantCulture));
-        }
-
-        private static string Address(string address)
-        {
-            if (FullAddress) return address;
-            int dot = address.LastIndexOf('.');
-            return dot >= 0 ? address.Substring(0, dot + 1) + "x" : "[masked]";
-        }
-
-        private static bool Write(ulong id, Session session, DateTime now, string title, Dictionary<string, string> fields, bool force = false)
-        {
-            bool first = session.WrittenDay != now.Date;
-            var changed = fields.Where(pair => first || !session.Values.ContainsKey(pair.Key) || session.Values[pair.Key] != pair.Value).ToList();
-            if (!first && !force && changed.Count == 0) return true;
-            var text = new StringBuilder();
-            text.AppendLine("[" + Time(now) + "] " + (first ? (session.Start.Date == now.Date ? "联机记录" : "联机会话续记") : title));
-            text.AppendLine(Separator);
-            text.AppendLine("会话开始：" + Time(session.Start));
-            text.AppendLine("Steam ID：" + Id(id));
-            if (first) text.AppendLine("Steam链接：https://steamcommunity.com/profiles/" + Id(id));
-            // Include previously known fields on the first block of a new day.
-            if (first)
-                foreach (var pair in session.Values)
-                    if (!fields.ContainsKey(pair.Key)) text.AppendLine(pair.Key + "：" + pair.Value);
-            foreach (var pair in changed) text.AppendLine(pair.Key + "：" + pair.Value);
-            text.AppendLine(Separator);
-            if (!Append(text.ToString(), now)) return false;
-            foreach (var pair in fields) session.Values[pair.Key] = pair.Value;
-            session.WrittenDay = now.Date;
-            return true;
-        }
-
         internal static void Observe(Player player)
         {
             if (!Enabled) return;
             lock (Gate)
             {
                 var now = DateTime.Now;
-                ulong id = player.SteamId64;
-                Session session;
-                if (!Sessions.TryGetValue(id, out session) || !session.Open)
-                    Sessions[id] = session = new Session(now);
-
-                var fields = new Dictionary<string, string>();
-                Add(fields, "Steam昵称", player.SteamName);
-                Add(fields, "连接状态", player.LogConnectionState == "active" ? "已连接" : player.LogConnectionState == "connecting" ? "连接中" : null);
-                Add(fields, "连接方式", player.LogUsingRelay ? "Steam中继" : string.IsNullOrEmpty(player.LogRemoteAddress) ? null : "直连");
-                string address = player.LogRemoteAddress;
-                if (!string.IsNullOrEmpty(address))
+                if (current == null) current = NewPeriod("未知", now);
+                Record r;
+                if (!Active.TryGetValue(player.SteamId64, out r))
                 {
-                    if (!session.Addresses.Contains(address)) Add(fields, "新增连接IP", Address(address));
+                    r = new Record { Id = player.SteamId64, Start = now, Period = current,
+                        Pending = joining || (current.World != "他人世界" && sampled == DS3Interop.NetStatus.Client) };
+                    Records.Add(r);
+                    Active.Add(r.Id, r);
+                    dirty = true;
                 }
-                Add(fields, "地区", player.Region);
+                Set(ref r.Name, player.SteamName);
+                Set(ref r.Hours, player.DS3Hours);
+                if (player.LicenseOwnerSteamId.HasValue && r.Owner != player.LicenseOwnerSteamId)
+                { r.Owner = player.LicenseOwnerSteamId; dirty = true; }
+                if (player.LogConnectionState == "active" && !r.Connected.HasValue)
+                { r.Connected = now; dirty = true; }
+                if (player.LogUsingRelay && r.Modes.Add("Steam中继")) dirty = true;
+                else if (!player.LogUsingRelay && !string.IsNullOrEmpty(player.LogRemoteAddress) && r.Modes.Add("直连")) dirty = true;
+                if (r.Ping < 0 && player.Ping >= 0 && !double.IsInfinity(player.Ping))
+                { r.Ping = player.Ping; dirty = true; }
                 if (!string.IsNullOrEmpty(player.CharSlot))
                 {
-                    Add(fields, "玩家编号", player.CharSlot);
-                    Add(fields, "游戏内角色名", player.CharName);
-                    if (player.TeamId >= 0)
+                    if (!r.Joined.HasValue) { r.Joined = now; dirty = true; }
+                    Set(ref r.Slot, player.CharSlot);
+                    Set(ref r.Character, player.CharName);
+                    if (player.TeamId >= 0) Set(ref r.Team, player.TeamId + "（" + player.TeamName + "）");
+                    if (player.Attributes != null)
                     {
-                        Add(fields, "阵营ID", player.TeamId);
-                        Add(fields, "阵营", player.TeamName);
+                        var a = player.Attributes;
+                        Set(ref r.Stats, $"等级{a.Level} / 生命{a.Vigor} / 集中{a.Attunement} / 持久{a.Endurance} / 体力未知 / 力量{a.Strength} / 敏捷{a.Dexterity} / 智力{a.Intelligence} / 信仰{a.Faith} / 幸运未知");
+                        if (r.Health == null) Set(ref r.Health, player.Health);
                     }
-                    Add(fields, "等级", player.Level);
-                    Add(fields, "生命力", player.Vigor);
-                    Add(fields, "集中力", player.Attunement);
-                    Add(fields, "持久力", player.Endurance);
-                    Add(fields, "力量", player.Strength);
-                    Add(fields, "敏捷", player.Dexterity);
-                    Add(fields, "智力", player.Intelligence);
-                    Add(fields, "信仰", player.Faith);
-                    if (!session.Values.ContainsKey("生命值")) Add(fields, "生命值", player.Health);
                 }
-                if (!session.Values.ContainsKey("延迟") && player.Ping >= 0 && !double.IsInfinity(player.Ping))
-                    Add(fields, "延迟", player.Ping.ToString("0.0", CultureInfo.InvariantCulture) + " ms");
-                Add(fields, "家庭共享", player.SharedGame);
-                if (player.LicenseOwnerSteamId.HasValue && player.LicenseOwnerSteamId.Value != player.SteamId64)
-                {
-                    string owner = Id(player.LicenseOwnerSteamId.Value);
-                    Add(fields, "共享账号主Steam ID", owner);
-                    Add(fields, "共享账号主Steam链接", "https://steamcommunity.com/profiles/" + owner);
-                }
-                Add(fields, "魂3游戏时长", player.DS3Hours);
-                if (Write(id, session, now, "玩家信息更新", fields) && !string.IsNullOrEmpty(address))
-                    session.Addresses.Add(address);
             }
         }
-
         internal static void Depart(ulong id)
         {
             if (!Enabled) return;
             lock (Gate)
             {
-                Session session;
-                if (!Sessions.TryGetValue(id, out session) || !session.Open) return;
-                var now = DateTime.Now;
-                var fields = new Dictionary<string, string>();
-                Add(fields, "连接状态", "已离开");
-                if (session.Addresses.Count > 0)
-                    Add(fields, "本次会话出现过的IP", string.Join("、", session.Addresses.Select(Address)));
-                Write(id, session, now, "玩家离开", fields, true);
-                session.Open = false;
+                Record r;
+                if (!Active.TryGetValue(id, out r)) return;
+                r.End = DateTime.Now;
+                r.Pending = false;
+                Active.Remove(id);
+                dirty = true;
             }
         }
-
         internal static void ApiResult(ulong id, string hours)
         {
             if (!Enabled) return;
             lock (Gate)
             {
-                Session session;
-                if (!Sessions.TryGetValue(id, out session)) return;
-                var fields = new Dictionary<string, string>();
-                Add(fields, "魂3游戏时长", hours);
-                if (fields.Count > 0) Write(id, session, DateTime.Now, "Steam信息补录", fields);
+                // Playtime belongs to the account, not a specific connection.
+                foreach (var r in Records.Where(x => x.Id == id && (!x.End.HasValue || DateTime.Now - x.End.Value < TimeSpan.FromMinutes(1))))
+                    Set(ref r.Hours, hours);
+            }
+        }
+        private static void Field(StringBuilder b, string key, string value)
+        { if (Valid(value) != null) b.AppendLine(key + "：" + value); }
+        private static string Render(DateTime date)
+        {
+            var b = new StringBuilder();
+            foreach (var group in Records.Where(r => r.Start.Date <= date && (!r.End.HasValue || r.End.Value.Date >= date))
+                .GroupBy(r => r.Period).OrderBy(g => g.Key.Start))
+            {
+                b.AppendLine("======【" + Time(group.Key.Start) + "】【处于：" + group.Key.World + "】======");
+                foreach (var account in group.GroupBy(r => r.Id).OrderBy(g => g.Min(r => r.Start)))
+                {
+                    var attempts = account.OrderBy(r => r.Start).ToList();
+                    var latest = attempts.Last();
+                    b.AppendLine("------------------------------------------------------------");
+                    Field(b, "Steam ID", Id(account.Key));
+                    Field(b, "Steam链接", "https://steamcommunity.com/profiles/" + Id(account.Key));
+                    Field(b, "Steam昵称", attempts.LastOrDefault(r => r.Name != null)?.Name);
+                    Field(b, "魂3游戏时长", attempts.LastOrDefault(r => r.Hours != null)?.Hours ?? "未知");
+                    b.AppendLine("【联机事件】（共" + attempts.Count + "次连接）");
+                    for (int i = 0; i < attempts.Count; i++)
+                    {
+                        var r = attempts[i];
+                        b.AppendLine("第" + (i + 1) + "次");
+                        Field(b, "连接尝试", Time(r.Start));
+                        Field(b, "连接成功", Clock(r.Connected));
+                        Field(b, "加入世界", Clock(r.Joined));
+                        Field(b, "离开连接", r.Interrupted ? "记录结束，实际断开未知" : r.End.HasValue ? Clock(r.End) : "尚未断开");
+                        Field(b, "连接结果", r.Joined.HasValue ? "已加载角色" : r.Connected.HasValue ? "已连接，未取得局内信息" : r.End.HasValue ? "未观察到连接成功" : "连接中");
+                        Field(b, "家庭共享", r.Owner.HasValue ? r.Owner.Value == r.Id ? "否" : "是" : "未知");
+                        if (r.Owner.HasValue && r.Owner.Value != r.Id)
+                            Field(b, "共享账号主Steam ID", Id(r.Owner.Value));
+                        b.AppendLine("【局内信息】：" + (r.Joined.HasValue ? "有" : "无"));
+                        Field(b, "玩家编号", r.Slot);
+                        Field(b, "角色名称", r.Character);
+                        Field(b, "阵营", r.Team);
+                        Field(b, "等级与加点", r.Stats);
+                        Field(b, "生命值", r.Health);
+                        b.AppendLine("【网络信息】");
+                        Field(b, "连接方式", string.Join("、", r.Modes));
+                        if (r.Ping >= 0) Field(b, "首次有效延迟", r.Ping.ToString("0.0", CultureInfo.InvariantCulture) + " ms");
+                    }
+                    b.AppendLine();
+                }
+            }
+            return b.ToString();
+        }
+        private static void Save(DateTime now)
+        {
+            if (now < retryAfter) return;
+            Days.Add(now.Date);
+            foreach (var r in Records) Days.Add(r.Start.Date);
+            for (int i = 0; i < 2; i++)
+            {
+                try
+                {
+                    foreach (var date in Days.OrderBy(d => d))
+                    {
+                        var body = Render(date);
+                        if (body.Length == 0) continue;
+                        string root = useFallback ? Fallback : Preferred;
+                        string dir = Path.Combine(root, "connection_log", date.ToString("yy.MM", CultureInfo.InvariantCulture));
+                        Directory.CreateDirectory(dir);
+                        string path = Path.Combine(dir, date.ToString("MM.dd", CultureInfo.InvariantCulture) + ".txt");
+                        string prefix;
+                        if (!Prefixes.TryGetValue(path, out prefix))
+                        {
+                            prefix = File.Exists(path) ? File.ReadAllText(path) + Environment.NewLine : "";
+                            Prefixes[path] = prefix;
+                        }
+                        string temp = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
+                        try
+                        {
+                            File.WriteAllText(temp, prefix + body, new UTF8Encoding(false));
+                            if (File.Exists(path)) File.Replace(temp, path, null);
+                            else File.Move(temp, path);
+                        }
+                        finally { if (File.Exists(temp)) File.Delete(temp); }
+                    }
+                    lastSave = now; dirty = false; return;
+                }
+                catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException || ex is System.Security.SecurityException || ex is ArgumentException || ex is NotSupportedException)
+                {
+                    if (!useFallback) { useFallback = true; continue; }
+                    retryAfter = now.AddMinutes(1);
+                    Trace.TraceWarning("Connection log unavailable; will retry.");
+                }
+            }
+        }
+        internal static void Finish()
+        {
+            if (!Enabled) return;
+            lock (Gate)
+            {
+                foreach (var r in Active.Values) { r.End = DateTime.Now; r.Interrupted = true; }
+                Active.Clear();
+                if (Records.Count > 0) Save(DateTime.Now);
             }
         }
     }
