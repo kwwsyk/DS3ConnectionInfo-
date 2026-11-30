@@ -361,7 +361,10 @@ namespace DS3ConnectionInfo
 
         public static NetStatus GetNetworkState()
         {
-            return MemoryManager.ReadGenericPtr<NetStatus>(ProcHandle, SprjSession, 0x16C);
+            // Do not dereference address zero if the session manager is not constructed yet.
+            long manager = MemoryManager.ReadGeneric<long>(ProcHandle, SprjSession);
+            if (manager == 0) throw new UnauthorizedAccessException("Null pointer in memory chain");
+            return MemoryManager.ReadGeneric<NetStatus>(ProcHandle, manager + 0x16C);
         }
 
         internal static bool TryGetNetworkState(out NetStatus status)
@@ -376,7 +379,7 @@ namespace DS3ConnectionInfo
                 status = value;
                 return true;
             }
-            catch (Exception error) when (IsMemoryUnavailable(error) || HasGameExited()) { return false; }
+            catch (Exception error) when (IsMemoryUnavailable(error)) { return false; }
         }
 
         public static bool InLoadingScreen()
