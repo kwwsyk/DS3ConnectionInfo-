@@ -21,11 +21,13 @@ namespace DS3ConnectionInfo
             internal Period Period;
             internal DateTime Start;
             internal DateTime? Connected, Joined, End;
-            internal bool Pending, Interrupted;
+            internal bool Pending, Interrupted, Missing;
+            internal Player Source;
+            internal DateTime? LeftWorld;
+            internal ETWPingMonitor.LogPingStats PingStats;
             internal string Name, Hours, Slot, Character, Team, Stats, Health;
             internal ulong? Owner;
             internal readonly HashSet<string> Modes = new HashSet<string>();
-            internal double Ping = -1;
         }
         private static readonly object Gate = new object();
         private static readonly List<Record> Records = new List<Record>();
@@ -35,7 +37,9 @@ namespace DS3ConnectionInfo
         private static readonly string Fallback = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "DS3ConnectionInfo");
         private static readonly string Preferred = GetPreferredRoot();
         private static Period current;
-        private static bool joining, dirty, useFallback;
+        private static bool joining, dirty, urgent, useFallback, finished;
+        private static int nonePolls;
+        private static readonly bool FullAddress = Environment.GetEnvironmentVariable("DS3_LOG_FULL_IP") != "0";
         private static DateTime lastSave, retryAfter;
         private static DateTime day = DateTime.Today;
         private static readonly HashSet<DateTime> Days = new HashSet<DateTime>();
@@ -61,7 +65,7 @@ namespace DS3ConnectionInfo
         }
         private static Period NewPeriod(string world, DateTime now) => new Period { World = world, Start = now };
 
-        // Called before polling connections. Commit transitions after the current poll.
+        // Sample before connection polling, resolve incoming-world transition after it.
         private static DS3Interop.NetStatus? sampled;
         internal static void SampleWorld()
         {
@@ -72,7 +76,28 @@ namespace DS3ConnectionInfo
                 try { sampled = DS3Interop.GetNetworkState(); } catch (Exception) { }
                 var now = DateTime.Now;
                 if (current == null) current = NewPeriod("未知", now);
-                if (sampled == DS3Interop.NetStatus.TryJoinSession) joining = true;
+                if (sampled == DS3Interop.NetStatus.None) nonePolls++; else nonePolls = 0;
+                if (sampled == DS3Interop.NetStatus.TryJoinSession ||
+                    (sampled == DS3Interop.NetStatus.Client && current.World != "他人世界"))
+                {
+                    joining = true;
+                    // A match can create connections before TryJoinSession is observed.
+                    foreach (var r in Active.Values)
+                        if (r.Period == current && !r.Joined.HasValue && !r.Missing) r.Pending = true;
+                }
+                bool own = sampled == DS3Interop.NetStatus.Host ||
+                    (nonePolls >= 2 && !joining && !DS3Interop.InLoadingScreen());
+                if (own && current.World != "自己世界")
+                {
+                    var previous = current;
+                    current = NewPeriod("自己世界", now);
+                    foreach (var r in Active.Values.Where(r => r.Period == previous))
+                    {
+                        if (previous.World == "未知") r.Period = current;
+                        else { r.LeftWorld = now; r.Pending = false; }
+                    }
+                    dirty = urgent = true;
+                }
             }
         }
         internal static void EndPoll()
@@ -81,34 +106,35 @@ namespace DS3ConnectionInfo
             lock (Gate)
             {
                 var now = DateTime.Now;
-                string world = null;
-                if (sampled == DS3Interop.NetStatus.Client) world = "他人世界";
-                else if (sampled == DS3Interop.NetStatus.Host || sampled == DS3Interop.NetStatus.None) world = "自己世界";
-                if (world != null && current.World != world)
+                if (sampled == DS3Interop.NetStatus.Client && current.World != "他人世界")
                 {
                     var previous = current;
-                    current = NewPeriod(world, now);
+                    current = NewPeriod("他人世界", now);
                     foreach (var r in Active.Values)
-                    {
-                        if (r.Period == previous && (previous.World == "未知" ||
-                            (world == "他人世界" && r.Pending)))
-                        {
-                            r.Period = current;
-                            r.Pending = false;
-                        }
-                    }
-                    joining = false;
-                    dirty = true;
+                        if (r.Period == previous && !r.Missing && (previous.World == "未知" || r.Pending))
+                        { r.Period = current; r.Pending = false; }
+                    dirty = urgent = true;
                 }
-                if (sampled == DS3Interop.NetStatus.FailJoinSession || sampled == DS3Interop.NetStatus.Host ||
-                    sampled == DS3Interop.NetStatus.Client)
+                if (sampled == DS3Interop.NetStatus.FailJoinSession ||
+                    sampled == DS3Interop.NetStatus.Host || sampled == DS3Interop.NetStatus.Client)
                 {
                     joining = false;
                     foreach (var r in Active.Values) r.Pending = false;
                 }
-                if (day != now.Date) { day = now.Date; dirty = true; }
-                if (dirty && now - lastSave >= TimeSpan.FromSeconds(5)) Save(now);
+                if (day != now.Date) { day = now.Date; dirty = urgent = true; }
+                if (dirty && (urgent || now - lastSave >= TimeSpan.FromSeconds(5))) Save(now);
             }
+        }
+        internal static void NetworkChanged()
+        {
+            if (!Enabled) return;
+            lock (Gate) { if (!finished) dirty = true; }
+        }
+        private static void CapturePing(Record r)
+        {
+            var ping = r.Source.LogPingStats();
+            if (ping.Count != r.PingStats.Count || ping.Sum != r.PingStats.Sum)
+            { r.PingStats = ping; dirty = true; }
         }
         internal static void Observe(Player player)
         {
@@ -121,47 +147,49 @@ namespace DS3ConnectionInfo
                 if (!Active.TryGetValue(player.SteamId64, out r))
                 {
                     r = new Record { Id = player.SteamId64, Start = now, Period = current,
-                        Pending = joining || (current.World != "他人世界" && sampled == DS3Interop.NetStatus.Client) };
+                        Pending = joining || (current.World != "他人世界" && sampled == DS3Interop.NetStatus.Client), Source = player };
                     Records.Add(r);
                     Active.Add(r.Id, r);
-                    dirty = true;
+                    dirty = urgent = true;
                 }
+                r.Missing = player.LogMissing;
+                if (r.Missing) return;
                 Set(ref r.Name, player.SteamName);
                 Set(ref r.Hours, player.DS3Hours);
                 if (player.LicenseOwnerSteamId.HasValue && r.Owner != player.LicenseOwnerSteamId)
                 { r.Owner = player.LicenseOwnerSteamId; dirty = true; }
                 if (player.LogConnectionState == "active" && !r.Connected.HasValue)
-                { r.Connected = now; dirty = true; }
+                { r.Connected = now; dirty = urgent = true; }
                 if (player.LogUsingRelay && r.Modes.Add("Steam中继")) dirty = true;
                 else if (!player.LogUsingRelay && !string.IsNullOrEmpty(player.LogRemoteAddress) && r.Modes.Add("直连")) dirty = true;
-                if (r.Ping < 0 && player.Ping >= 0 && !double.IsInfinity(player.Ping))
-                { r.Ping = player.Ping; dirty = true; }
+                CapturePing(r);
                 if (!string.IsNullOrEmpty(player.CharSlot))
                 {
-                    if (!r.Joined.HasValue) { r.Joined = now; dirty = true; }
+                    if (!r.Joined.HasValue) { r.Joined = now; dirty = urgent = true; }
                     Set(ref r.Slot, player.CharSlot);
                     Set(ref r.Character, player.CharName);
                     if (player.TeamId >= 0) Set(ref r.Team, player.TeamId + "（" + player.TeamName + "）");
                     if (player.Attributes != null)
                     {
                         var a = player.Attributes;
-                        Set(ref r.Stats, $"等级{a.Level} / 生命{a.Vigor} / 集中{a.Attunement} / 持久{a.Endurance} / 体力未知 / 力量{a.Strength} / 敏捷{a.Dexterity} / 智力{a.Intelligence} / 信仰{a.Faith} / 幸运未知");
+                        Set(ref r.Stats, $"等级{a.Level} / 生命{a.Vigor} / 集中{a.Attunement} / 持久{a.Endurance} / 体力{a.Vitality?.ToString() ?? "未知"} / 力量{a.Strength} / 敏捷{a.Dexterity} / 智力{a.Intelligence} / 信仰{a.Faith} / 幸运{a.Luck?.ToString() ?? "未知"}");
                         if (r.Health == null) Set(ref r.Health, player.Health);
                     }
                 }
             }
         }
-        internal static void Depart(ulong id)
+        internal static void Depart(Player player, DateTime when)
         {
             if (!Enabled) return;
             lock (Gate)
             {
                 Record r;
-                if (!Active.TryGetValue(id, out r)) return;
-                r.End = DateTime.Now;
+                if (!Active.TryGetValue(player.SteamId64, out r)) return;
+                CapturePing(r);
+                r.End = when;
                 r.Pending = false;
-                Active.Remove(id);
-                dirty = true;
+                Active.Remove(player.SteamId64);
+                dirty = urgent = true;
             }
         }
         internal static void ApiResult(ulong id, string hours)
@@ -169,6 +197,7 @@ namespace DS3ConnectionInfo
             if (!Enabled) return;
             lock (Gate)
             {
+                if (finished) return;
                 // Playtime belongs to the account, not a specific connection.
                 foreach (var r in Records.Where(x => x.Id == id && (!x.End.HasValue || DateTime.Now - x.End.Value < TimeSpan.FromMinutes(1))))
                     Set(ref r.Hours, hours);
@@ -176,6 +205,16 @@ namespace DS3ConnectionInfo
         }
         private static void Field(StringBuilder b, string key, string value)
         { if (Valid(value) != null) b.AppendLine(key + "：" + value); }
+        private static string FormatAddress(string key)
+        {
+            if (FullAddress) return key;
+            int dot = key.LastIndexOf('.');
+            return dot >= 0 ? key.Substring(0, dot + 1) + "x" + (key.EndsWith(" [relay]") ? " [relay]" : "") : "[masked]";
+        }
+        private static string FormatPing(ETWPingMonitor.LogPingStats p)
+        {
+            return string.Format(CultureInfo.InvariantCulture, "平均 {0:0.0} ms / 最低 {1:0.0} ms / 最高 {2:0.0} ms（{3}次采样）", p.Sum / p.Count, p.Min, p.Max, p.Count);
+        }
         private static string Render(DateTime date)
         {
             var b = new StringBuilder();
@@ -186,7 +225,6 @@ namespace DS3ConnectionInfo
                 foreach (var account in group.GroupBy(r => r.Id).OrderBy(g => g.Min(r => r.Start)))
                 {
                     var attempts = account.OrderBy(r => r.Start).ToList();
-                    var latest = attempts.Last();
                     b.AppendLine("------------------------------------------------------------");
                     Field(b, "Steam ID", Id(account.Key));
                     Field(b, "Steam链接", "https://steamcommunity.com/profiles/" + Id(account.Key));
@@ -204,7 +242,11 @@ namespace DS3ConnectionInfo
                         Field(b, "连接结果", r.Joined.HasValue ? "已加载角色" : r.Connected.HasValue ? "已连接，未取得局内信息" : r.End.HasValue ? "未观察到连接成功" : "连接中");
                         Field(b, "家庭共享", r.Owner.HasValue ? r.Owner.Value == r.Id ? "否" : "是" : "未知");
                         if (r.Owner.HasValue && r.Owner.Value != r.Id)
+                        {
                             Field(b, "共享账号主Steam ID", Id(r.Owner.Value));
+                            Field(b, "共享账号主Steam链接", "https://steamcommunity.com/profiles/" + Id(r.Owner.Value));
+                        }
+                        if (r.LeftWorld.HasValue) Field(b, "本地离开世界", Clock(r.LeftWorld));
                         b.AppendLine("【局内信息】：" + (r.Joined.HasValue ? "有" : "无"));
                         Field(b, "玩家编号", r.Slot);
                         Field(b, "角色名称", r.Character);
@@ -213,7 +255,14 @@ namespace DS3ConnectionInfo
                         Field(b, "生命值", r.Health);
                         b.AppendLine("【网络信息】");
                         Field(b, "连接方式", string.Join("、", r.Modes));
-                        if (r.Ping >= 0) Field(b, "首次有效延迟", r.Ping.ToString("0.0", CultureInfo.InvariantCulture) + " ms");
+                        if (r.PingStats.Count > 0) Field(b, "延迟统计", FormatPing(r.PingStats));
+                        var addresses = r.Source.LogAddresses();
+                        if (addresses.Count > 0)
+                        {
+                            b.AppendLine("出现过的IP及地区：");
+                            foreach (var address in addresses)
+                                b.AppendLine("  " + FormatAddress(address.Key) + "（" + (Valid(address.Value) ?? "地区未知") + "）");
+                        }
                     }
                     b.AppendLine();
                 }
@@ -252,7 +301,7 @@ namespace DS3ConnectionInfo
                         }
                         finally { if (File.Exists(temp)) File.Delete(temp); }
                     }
-                    lastSave = now; dirty = false; return;
+                    lastSave = now; dirty = urgent = false; return;
                 }
                 catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException || ex is System.Security.SecurityException || ex is ArgumentException || ex is NotSupportedException)
                 {
@@ -267,7 +316,9 @@ namespace DS3ConnectionInfo
             if (!Enabled) return;
             lock (Gate)
             {
-                foreach (var r in Active.Values) { r.End = DateTime.Now; r.Interrupted = true; }
+                if (finished) return;
+                finished = true;
+                foreach (var r in Active.Values) { CapturePing(r); r.End = DateTime.Now; r.Interrupted = true; }
                 Active.Clear();
                 if (Records.Count > 0) Save(DateTime.Now);
             }
