@@ -186,7 +186,7 @@ namespace DS3ConnectionInfo
             Dispatcher.BeginInvoke(DispatcherPriority.ContextIdle, new Action(overlay.UpdatePosition));
 
             if (DS3Interop.HasGameExited()) { CloseAfterGameExit(); return; }
-            if (!stateReady) { pingFilterTimer.Stop(); return; }
+            if (!stateReady) { if (pingFilterTimer.IsEnabled) pingCheked = false; pingFilterTimer.Stop(); return; }
             if (reoSpamming && !Settings.Default.SpamRedEyeOrb)
             {
                 reoSpamming = false;
@@ -317,49 +317,48 @@ namespace DS3ConnectionInfo
             }
             // The window may exist long before SprjSessionManager is initialized.
             gameStartTimer.Stop();
+            DS3Interop.Process.Exited += DarkSouls_HasExited;
+            try { DS3Interop.Process.EnableRaisingEvents = true; }
+            catch (InvalidOperationException) { CloseAfterGameExit(); return; }
+            catch (System.ComponentModel.Win32Exception) when (DS3Interop.HasGameExited()) { CloseAfterGameExit(); return; }
+            if (DS3Interop.HasGameExited()) { CloseAfterGameExit(); return; }
+            labelGameState.Content = UiText.Current["Running"];
+            labelGameState.Foreground = Brushes.LawnGreen;
+
+            File.WriteAllText("steam_appid.txt", "374320");
+            if (!SteamAPI.Init())
             {
-                DS3Interop.Process.Exited += DarkSouls_HasExited;
-                try { DS3Interop.Process.EnableRaisingEvents = true; }
-                catch (InvalidOperationException) { CloseAfterGameExit(); return; }
-                catch (System.ComponentModel.Win32Exception) when (DS3Interop.HasGameExited()) { CloseAfterGameExit(); return; }
-                if (DS3Interop.HasGameExited()) { CloseAfterGameExit(); return; }
-                labelGameState.Content = UiText.Current["Running"];
-                labelGameState.Foreground = Brushes.LawnGreen;
-
-                File.WriteAllText("steam_appid.txt", "374320");
-                if (!SteamAPI.Init())
-                {
-                    MessageBox.Show(UiText.Current["SteamInit"], UiText.Current["SteamError"], MessageBoxButton.OK, MessageBoxImage.Error);
-                    Close();
-                    return;
-                }
-                steamInitialized = true;
-                Player.ResetAuthInfo();
-                authCallback = Callback<ValidateAuthTicketResponse_t>.Create(Player.OnAuthTicketResponse);
-
-                if (Settings.Default.UseHotkeys && !HotkeyManager.Enable())
-                    MessageBox.Show(UiText.Current["KeyboardInit"], UiText.Current["WindowsError"], MessageBoxButton.OK, MessageBoxImage.Error);
-
-                if (!overlay.InstallMsgHook())
-                    MessageBox.Show(UiText.Current["OverlayInit"], UiText.Current["WindowsError"], MessageBoxButton.OK, MessageBoxImage.Error);
-
-                overlay.UpdateVisibility();
-                if (swBorderless.IsOn ^ DS3Interop.Borderless)
-                    DS3Interop.MakeBorderless(swBorderless.IsOn);
-
-                HotkeyManager.AddHotkey(DS3Interop.WinHandle, () => Settings.Default.BorderlessHotkey, () => swBorderless.IsOn ^= true);
-                HotkeyManager.AddHotkey(DS3Interop.WinHandle, () => Settings.Default.OverlayHotkey, () => swOverlay.IsOn ^= true);
-                HotkeyManager.AddHotkey(DS3Interop.WinHandle, () => Settings.Default.PingFilterHotkey, () => Settings.Default.UsePingFilter ^= true);
-                HotkeyManager.AddHotkey(DS3Interop.WinHandle, () => Settings.Default.REOHotkey, () => OnlineHotkey(11));
-                HotkeyManager.AddHotkey(DS3Interop.WinHandle, () => Settings.Default.RSDHotkey, () => OnlineHotkey(10));
-                HotkeyManager.AddHotkey(DS3Interop.WinHandle, () => Settings.Default.WSDHotkey, () => OnlineHotkey(4));
-                HotkeyManager.AddHotkey(DS3Interop.WinHandle, () => Settings.Default.LeaveSessionHotkey, () => SafeLeaveSession());
-
-                if (DS3Interop.HasGameExited()) { CloseAfterGameExit(); return; }
-                ETWPingMonitor.Start();
-                updateTimer.Start();
-                gameStartTimer.Stop();
+                MessageBox.Show(UiText.Current["SteamInit"], UiText.Current["SteamError"], MessageBoxButton.OK, MessageBoxImage.Error);
+                Close();
+                return;
             }
+            steamInitialized = true;
+            Player.ResetAuthInfo();
+            authCallback = Callback<ValidateAuthTicketResponse_t>.Create(Player.OnAuthTicketResponse);
+
+            if (Settings.Default.UseHotkeys && !HotkeyManager.Enable())
+                MessageBox.Show(UiText.Current["KeyboardInit"], UiText.Current["WindowsError"], MessageBoxButton.OK, MessageBoxImage.Error);
+
+            if (closing || DS3Interop.HasGameExited()) { CloseAfterGameExit(); return; }
+            if (!overlay.InstallMsgHook())
+                MessageBox.Show(UiText.Current["OverlayInit"], UiText.Current["WindowsError"], MessageBoxButton.OK, MessageBoxImage.Error);
+
+            if (closing || DS3Interop.HasGameExited()) { CloseAfterGameExit(); return; }
+            overlay.UpdateVisibility();
+            if (swBorderless.IsOn ^ DS3Interop.Borderless)
+                DS3Interop.MakeBorderless(swBorderless.IsOn);
+
+            HotkeyManager.AddHotkey(DS3Interop.WinHandle, () => Settings.Default.BorderlessHotkey, () => swBorderless.IsOn ^= true);
+            HotkeyManager.AddHotkey(DS3Interop.WinHandle, () => Settings.Default.OverlayHotkey, () => swOverlay.IsOn ^= true);
+            HotkeyManager.AddHotkey(DS3Interop.WinHandle, () => Settings.Default.PingFilterHotkey, () => Settings.Default.UsePingFilter ^= true);
+            HotkeyManager.AddHotkey(DS3Interop.WinHandle, () => Settings.Default.REOHotkey, () => OnlineHotkey(11));
+            HotkeyManager.AddHotkey(DS3Interop.WinHandle, () => Settings.Default.RSDHotkey, () => OnlineHotkey(10));
+            HotkeyManager.AddHotkey(DS3Interop.WinHandle, () => Settings.Default.WSDHotkey, () => OnlineHotkey(4));
+            HotkeyManager.AddHotkey(DS3Interop.WinHandle, () => Settings.Default.LeaveSessionHotkey, () => SafeLeaveSession());
+
+            if (DS3Interop.HasGameExited()) { CloseAfterGameExit(); return; }
+            ETWPingMonitor.Start();
+            updateTimer.Start();
         }
 
         private void OnlineHotkey(int effect)
