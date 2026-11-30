@@ -23,6 +23,7 @@ namespace DS3ConnectionInfo
         private DateTime? missingSince;
         internal bool LogMissing => missingSince.HasValue;
         private readonly object networkGate = new object();
+        private string currentAddressKey;
         private readonly Dictionary<string, string> observedAddresses = new Dictionary<string, string>();
         private ETWPingMonitor.LogPingStats completedPing;
         internal Dictionary<string, string> LogAddresses()
@@ -179,7 +180,7 @@ namespace DS3ConnectionInfo
                 if (NetId != 0) ETWPingMonitor.Register(NetId);
             }
             if (!endpointChanged && !modeChanged) return;
-            if (session.m_nRemoteIP == 0) { Region = null; return; }
+            if (session.m_nRemoteIP == 0) { lock (networkGate) { currentAddressKey = null; Region = null; } return; }
             string address = LogRemoteAddress;
             bool relay = LogUsingRelay;
             string label = relay ? "Steam中继" : IsPrivateAddress(IPAddress.Parse(address).GetAddressBytes()) ? "私有地址" : null;
@@ -187,6 +188,7 @@ namespace DS3ConnectionInfo
             bool query = false;
             lock (networkGate)
             {
+                currentAddressKey = key;
                 if (!observedAddresses.ContainsKey(key))
                 {
                     observedAddresses.Add(key, label);
@@ -195,13 +197,14 @@ namespace DS3ConnectionInfo
                 string known = observedAddresses[key];
                 Region = relay ? "[STEAM RELAY]" : known ?? "...";
             }
+            ConnectionLog.NetworkChanged();
             if (query)
                 IpLocationAPI.GetLocationAsync(address, result =>
                 {
                     lock (networkGate)
                     {
                         observedAddresses[key] = result;
-                        if (LogRemoteAddress == address && !LogUsingRelay) Region = result;
+                        if (currentAddressKey == key) Region = result;
                     }
                     ConnectionLog.NetworkChanged();
                 });
@@ -256,6 +259,7 @@ namespace DS3ConnectionInfo
             foreach (var id in pendingOwners.Where(pair => now - pair.Value.Key > PendingOwnerLifetime).Select(pair => pair.Key).ToList())
                 pendingOwners.Remove(id);
             var seen = new HashSet<CSteamID>();
+            var failed = new HashSet<CSteamID>();
             int cnt = SteamFriends.GetCoplayFriendCount();
             // Continue polling existing peers even when the coplay list changes.
             var candidates = new HashSet<CSteamID>(activePlayers.Keys);
@@ -263,8 +267,12 @@ namespace DS3ConnectionInfo
             foreach (CSteamID id in candidates)
             {
                 P2PSessionState_t session;
-                if (!SteamNetworking.GetP2PSessionState(id, out session) ||
-                    (session.m_bConnectionActive == 0 && session.m_bConnecting == 0)) continue;
+                if (!SteamNetworking.GetP2PSessionState(id, out session)) continue;
+                if (session.m_bConnectionActive == 0 && session.m_bConnecting == 0)
+                {
+                    if (session.m_eP2PSessionError != 0) failed.Add(id);
+                    continue;
+                }
                 seen.Add(id);
                 Player player;
                 if (!activePlayers.TryGetValue(id, out player))
@@ -278,7 +286,7 @@ namespace DS3ConnectionInfo
                 if (seen.Contains(pair.Key)) continue;
                 var player = pair.Value;
                 if (!player.missingSince.HasValue) player.missingSince = now;
-                if (now - player.missingSince.Value < TimeSpan.FromSeconds(1)) continue;
+                if (!failed.Contains(pair.Key) && now - player.missingSince.Value < TimeSpan.FromSeconds(1)) continue;
                 ConnectionLog.Depart(player, player.missingSince.Value.ToLocalTime());
                 ETWPingMonitor.Unregister(player.NetId);
                 activePlayers.Remove(pair.Key);
