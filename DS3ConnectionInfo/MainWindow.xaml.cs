@@ -140,10 +140,12 @@ namespace DS3ConnectionInfo
 
         private void UpdateTimer_Tick(object sender, EventArgs e)
         {
+            ConnectionLog.SampleWorld();
             SteamAPI.RunCallbacks();
             Player.UpdatePlayerList();
             Player.UpdateInGameInfo();
             foreach (Player player in Player.ActivePlayers()) ConnectionLog.Observe(player);
+            ConnectionLog.EndPoll();
             playerData.Clear();
 
             foreach (Player p in Player.ActivePlayers().OrderBy(p => p.TeamAlliegance))
@@ -312,6 +314,7 @@ namespace DS3ConnectionInfo
 
         private void StopSteam()
         {
+            if (steamInitialized) ConnectionLog.Finish();
             if (authCallback != null)
             {
                 authCallback.Dispose();
