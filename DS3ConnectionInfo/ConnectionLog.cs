@@ -23,7 +23,10 @@ namespace DS3ConnectionInfo
             internal DateTime? Connected, Joined, End;
             internal bool Pending, Interrupted, Missing;
             internal Player Source;
-            internal DateTime? LeftWorld;
+            internal DateTime? LeftWorld, Reappeared;
+            internal bool WorldGap, Continuation;
+            internal int GapCount;
+            internal DateTime? TransportStart;
             internal ETWPingMonitor.LogPingStats PingStats;
             internal string Name, Hours, Slot, Character, Team, Stats, Health;
             internal ulong? Owner;
@@ -32,6 +35,7 @@ namespace DS3ConnectionInfo
         private static readonly object Gate = new object();
         private static readonly List<Record> Records = new List<Record>();
         private static readonly Dictionary<ulong, Record> Active = new Dictionary<ulong, Record>();
+        private static readonly Dictionary<string, string> LastBodies = new Dictionary<string, string>();
         private static readonly Dictionary<string, string> Prefixes = new Dictionary<string, string>();
         private static readonly bool Enabled = Environment.GetEnvironmentVariable("DS3_CONNECTION_LOG") != "0";
         private static readonly string Fallback = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "DS3ConnectionInfo");
@@ -110,9 +114,12 @@ namespace DS3ConnectionInfo
                 {
                     var previous = current;
                     current = NewPeriod("他人世界", now);
-                    foreach (var r in Active.Values)
-                        if (r.Period == previous && !r.Missing && (previous.World == "未知" || r.Pending))
+                    foreach (var r in Active.Values.Where(r => r.Period == previous))
+                    {
+                        if (!r.Missing && (previous.World == "未知" || r.Pending))
                         { r.Period = current; r.Pending = false; }
+                        else { r.LeftWorld = now; r.Pending = false; }
+                    }
                     dirty = urgent = true;
                 }
                 if (sampled == DS3Interop.NetStatus.FailJoinSession ||
@@ -152,8 +159,35 @@ namespace DS3ConnectionInfo
                     Active.Add(r.Id, r);
                     dirty = urgent = true;
                 }
+                bool recovered = r.Missing && !player.LogMissing;
                 r.Missing = player.LogMissing;
                 if (r.Missing) return;
+                if (recovered) { r.GapCount++; dirty = true; }
+                if (r.LeftWorld.HasValue && r.Period != current)
+                {
+                    // Do not overwrite the previous world's character with a residual slot.
+                    // Only a missing character followed by two valid observations in a stable
+                    // new world is accepted as a new participation on the same transport.
+                    if (string.IsNullOrEmpty(player.CharSlot))
+                    {
+                        r.WorldGap = true;
+                        r.Reappeared = null;
+                    }
+                    else if (r.WorldGap && !joining &&
+                        (sampled == DS3Interop.NetStatus.Host || sampled == DS3Interop.NetStatus.Client))
+                    {
+                        if (!r.Reappeared.HasValue) r.Reappeared = now;
+                        else
+                        {
+                            var next = new Record { Id = r.Id, Period = current, Start = r.Reappeared.Value,
+                                TransportStart = r.TransportStart ?? r.Start, Connected = r.Connected,
+                                Joined = r.Reappeared, Continuation = true, Source = player };
+                            Records.Add(next);
+                            Active[r.Id] = r = next;
+                            dirty = urgent = true;
+                        }
+                    }
+                }
                 Set(ref r.Name, player.SteamName);
                 Set(ref r.Hours, player.DS3Hours);
                 if (player.LicenseOwnerSteamId.HasValue && r.Owner != player.LicenseOwnerSteamId)
@@ -163,7 +197,7 @@ namespace DS3ConnectionInfo
                 if (player.LogUsingRelay && r.Modes.Add("Steam中继")) dirty = true;
                 else if (!player.LogUsingRelay && !string.IsNullOrEmpty(player.LogRemoteAddress) && r.Modes.Add("直连")) dirty = true;
                 CapturePing(r);
-                if (!string.IsNullOrEmpty(player.CharSlot))
+                if (!r.LeftWorld.HasValue && !string.IsNullOrEmpty(player.CharSlot))
                 {
                     if (!r.Joined.HasValue) { r.Joined = now; dirty = urgent = true; }
                     Set(ref r.Slot, player.CharSlot);
@@ -185,9 +219,12 @@ namespace DS3ConnectionInfo
             {
                 Record r;
                 if (!Active.TryGetValue(player.SteamId64, out r)) return;
-                CapturePing(r);
-                r.End = when;
-                r.Pending = false;
+                foreach (var segment in Records.Where(x => x.Source == player && !x.End.HasValue))
+                {
+                    CapturePing(segment);
+                    segment.End = when;
+                    segment.Pending = false;
+                }
                 Active.Remove(player.SteamId64);
                 dirty = urgent = true;
             }
@@ -230,15 +267,17 @@ namespace DS3ConnectionInfo
                     Field(b, "Steam链接", "https://steamcommunity.com/profiles/" + Id(account.Key));
                     Field(b, "Steam昵称", attempts.LastOrDefault(r => r.Name != null)?.Name);
                     Field(b, "魂3游戏时长", attempts.LastOrDefault(r => r.Hours != null)?.Hours ?? "未知");
-                    b.AppendLine("【联机事件】（共" + attempts.Count + "次连接）");
+                    b.AppendLine("【联机事件】（" + attempts.Count + "条连接或参与记录）");
                     for (int i = 0; i < attempts.Count; i++)
                     {
                         var r = attempts[i];
                         b.AppendLine("第" + (i + 1) + "次");
-                        Field(b, "连接尝试", Time(r.Start));
+                        Field(b, "连接尝试", Time(r.TransportStart ?? r.Start));
+                        if (r.Continuation) Field(b, "世界参与", "残留连接重新加载角色（未新建P2P连接）");
+                        if (r.GapCount > 0) Field(b, "短暂连接波动", r.GapCount + "次");
                         Field(b, "连接成功", Clock(r.Connected));
                         Field(b, "加入世界", Clock(r.Joined));
-                        Field(b, "离开连接", r.Interrupted ? "记录结束，实际断开未知" : r.End.HasValue ? Clock(r.End) : "尚未断开");
+                        Field(b, "离开连接", r.Interrupted ? "记录结束：" + Clock(r.End) + "，实际断开未知" : r.End.HasValue ? Clock(r.End) : "尚未断开");
                         Field(b, "连接结果", r.Joined.HasValue ? "已加载角色" : r.Connected.HasValue ? "已连接，未取得局内信息" : r.End.HasValue ? "未观察到连接成功" : "连接中");
                         Field(b, "家庭共享", r.Owner.HasValue ? r.Owner.Value == r.Id ? "否" : "是" : "未知");
                         if (r.Owner.HasValue && r.Owner.Value != r.Id)
@@ -256,6 +295,7 @@ namespace DS3ConnectionInfo
                         b.AppendLine("【网络信息】");
                         Field(b, "连接方式", string.Join("、", r.Modes));
                         if (r.PingStats.Count > 0) Field(b, "延迟统计", FormatPing(r.PingStats));
+                        if (r.Continuation || r.LeftWorld.HasValue) Field(b, "网络统计范围", "同一P2P连接累计观测");
                         var addresses = r.Source.LogAddresses();
                         if (addresses.Count > 0)
                         {
@@ -292,12 +332,15 @@ namespace DS3ConnectionInfo
                             prefix = File.Exists(path) ? File.ReadAllText(path) + Environment.NewLine : "";
                             Prefixes[path] = prefix;
                         }
+                        string last;
+                        if (LastBodies.TryGetValue(path, out last) && last == body && File.Exists(path)) continue;
                         string temp = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
                         try
                         {
                             File.WriteAllText(temp, prefix + body, new UTF8Encoding(false));
                             if (File.Exists(path)) File.Replace(temp, path, null);
                             else File.Move(temp, path);
+                            LastBodies[path] = body;
                         }
                         finally { if (File.Exists(temp)) File.Delete(temp); }
                     }
@@ -318,7 +361,7 @@ namespace DS3ConnectionInfo
             {
                 if (finished) return;
                 finished = true;
-                foreach (var r in Active.Values) { CapturePing(r); r.End = DateTime.Now; r.Interrupted = true; }
+                foreach (var r in Records.Where(x => !x.End.HasValue)) { CapturePing(r); r.End = DateTime.Now; r.Interrupted = true; }
                 Active.Clear();
                 if (Records.Count > 0) Save(DateTime.Now);
             }
