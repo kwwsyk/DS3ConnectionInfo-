@@ -49,6 +49,22 @@ internal static class Program
         memory[0x5044] = stats;
         memory[0x70D8] = BitConverter.GetBytes(hp).Concat(BitConverter.GetBytes(maximum)).ToArray();
     }
+    private static void GameLifecycle()
+    {
+        var type = typeof(DS3Interop);
+        var probe = type.GetMethod("TryGetNetworkState", BindingFlags.Static | BindingFlags.NonPublic);
+        var exited = type.GetMethod("HasGameExited", BindingFlags.Static | BindingFlags.NonPublic);
+        var unavailable = type.GetMethod("IsMemoryUnavailable", BindingFlags.Static | BindingFlags.NonPublic);
+        Check((bool)exited.Invoke(null, null), "unattached game is not alive");
+        object[] args = { DS3Interop.NetStatus.None };
+        Check(!(bool)probe.Invoke(null, args), "network status unavailable before attach");
+        Check((bool)unavailable.Invoke(null, new object[] { new UnauthorizedAccessException("ReadProcessMemory Failed") }),
+            "transient memory read is recognized");
+        Check((bool)unavailable.Invoke(null, new object[] { new System.ComponentModel.Win32Exception(299) }),
+            "partial copy during game exit is recognized");
+        Check(!(bool)unavailable.Invoke(null, new object[] { new InvalidOperationException("unrelated error") }),
+            "unrelated errors are not swallowed");
+    }
     private static void Attributes()
     {
         Fixture(800, 1323); var a = PlayerAttributes.Read(0x1000, Read);
@@ -313,7 +329,7 @@ internal static class Program
             if(args.Length==2 && args[0]=="--save-language") { UiText.Current.SelectLanguage(args[1]);Settings.Default.Save();return 0; }
             if(args.Length==2 && args[0]=="--check-language") {Check(UiText.Current.Language==args[1],"saved language restored in a new process");return 0;}
             if(args.Contains("--live")) {Live();return 0;}
-            Attributes();Migration();StalePlayers();ColumnLayout(args[0]);
+            GameLifecycle();Attributes();Migration();StalePlayers();ColumnLayout(args[0]);
             if(args.Length>1) {Render(args[1]);Languages(Path.GetDirectoryName(args[1]));FieldOptions(args[0],Path.GetDirectoryName(args[1]));}
             Console.WriteLine(count+" checks passed");return 0;
         }
