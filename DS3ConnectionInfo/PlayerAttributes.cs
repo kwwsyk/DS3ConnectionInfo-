@@ -9,6 +9,8 @@ namespace DS3ConnectionInfo
         public int Vigor { get; private set; }
         public int Attunement { get; private set; }
         public int Endurance { get; private set; }
+        public int? Vitality { get; private set; }
+        public int? Luck { get; private set; }
         public int Strength { get; private set; }
         public int Dexterity { get; private set; }
         public int Intelligence { get; private set; }
@@ -32,6 +34,10 @@ namespace DS3ConnectionInfo
                 Dexterity = BitConverter.ToInt32(stats, 0x10),
                 Intelligence = BitConverter.ToInt32(stats, 0x14),
                 Faith = BitConverter.ToInt32(stats, 0x18),
+                // PlayerGameData +0x60 (Luck), +0x6C (Vitality).
+                // Keep these nullable until the synchronized values pass a basic range check.
+                Luck = AttributeOrNull(BitConverter.ToInt32(stats, 0x1C)),
+                Vitality = AttributeOrNull(BitConverter.ToInt32(stats, 0x28)),
                 Level = BitConverter.ToInt32(stats, 0x2C)
             };
             // Live ChrDataModule HP/max HP uses the same context for host and phantom.
@@ -52,6 +58,8 @@ namespace DS3ConnectionInfo
             catch (UnauthorizedAccessException) { } // Attribute data can outlive live HP data.
             return result;
         }
+
+        private static int? AttributeOrNull(int value) => value >= 1 && value <= 99 ? (int?)value : null;
 
         private static byte[] Bytes(long address, int count, Func<long, int, byte[]> read)
         {
