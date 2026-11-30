@@ -20,6 +20,8 @@ namespace DS3ConnectionInfo
         private static Dictionary<CSteamID, Player> activePlayers = new Dictionary<CSteamID, Player>();
 
         private P2PSessionState_t sessionState;
+        private DateTime? missingSince;
+        internal bool LogMissing => missingSince.HasValue;
         private ulong? licenseOwner;
         // Callbacks and player polling run on the WPF dispatcher thread.
         private static readonly Dictionary<CSteamID, KeyValuePair<DateTime, ulong>> pendingOwners =
@@ -210,28 +212,34 @@ namespace DS3ConnectionInfo
             var now = DateTime.UtcNow;
             foreach (var id in pendingOwners.Where(pair => now - pair.Value.Key > PendingOwnerLifetime).Select(pair => pair.Key).ToList())
                 pendingOwners.Remove(id);
+            var seen = new HashSet<CSteamID>();
             int cnt = SteamFriends.GetCoplayFriendCount();
-            for (int i = 0; i < cnt; i++)
+            // Continue polling existing peers even when the coplay list changes.
+            var candidates = new HashSet<CSteamID>(activePlayers.Keys);
+            for (int i = 0; i < cnt; i++) candidates.Add(SteamFriends.GetCoplayFriend(i));
+            foreach (CSteamID id in candidates)
             {
-                CSteamID id = SteamFriends.GetCoplayFriend(i);
-
-                P2PSessionState_t session = new P2PSessionState_t();
-                if (!SteamNetworking.GetP2PSessionState(id, out session) || (session.m_bConnectionActive == 0 && session.m_bConnecting == 0))
-                {
-                    if (activePlayers.ContainsKey(id))
-                    {
-                        ConnectionLog.Depart(id.m_SteamID);
-                        ETWPingMonitor.Unregister(activePlayers[id].NetId);
-                        activePlayers.Remove(id);
-                        pendingOwners.Remove(id);
-                    }
-                    continue;
-                }
-                if (!activePlayers.ContainsKey(id))
-                    activePlayers[id] = new Player(id);
-                
-                activePlayers[id].UpdateNetInfo(session);
+                P2PSessionState_t session;
+                if (!SteamNetworking.GetP2PSessionState(id, out session) ||
+                    (session.m_bConnectionActive == 0 && session.m_bConnecting == 0)) continue;
+                seen.Add(id);
+                Player player;
+                if (!activePlayers.TryGetValue(id, out player))
+                    activePlayers[id] = player = new Player(id);
+                player.missingSince = null;
+                player.UpdateNetInfo(session);
                 OptionalSteamInfo.Request(id.m_SteamID);
+            }
+            foreach (var pair in activePlayers.ToList())
+            {
+                if (seen.Contains(pair.Key)) continue;
+                var player = pair.Value;
+                if (!player.missingSince.HasValue) player.missingSince = now;
+                if (now - player.missingSince.Value < TimeSpan.FromSeconds(1)) continue;
+                ConnectionLog.Depart(pair.Key.m_SteamID);
+                ETWPingMonitor.Unregister(player.NetId);
+                activePlayers.Remove(pair.Key);
+                pendingOwners.Remove(pair.Key);
             }
         }
     }
