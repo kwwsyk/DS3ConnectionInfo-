@@ -71,13 +71,12 @@ namespace DS3ConnectionInfo
 
         // Sample before connection polling, resolve incoming-world transition after it.
         private static DS3Interop.NetStatus? sampled;
-        internal static void SampleWorld()
+        internal static void SampleWorld(DS3Interop.NetStatus? status)
         {
             if (!Enabled) return;
             lock (Gate)
             {
-                sampled = null;
-                try { sampled = DS3Interop.GetNetworkState(); } catch (Exception) { }
+                sampled = status;
                 var now = DateTime.Now;
                 if (current == null) current = NewPeriod("未知", now);
                 if (sampled == DS3Interop.NetStatus.None) nonePolls++; else nonePolls = 0;
