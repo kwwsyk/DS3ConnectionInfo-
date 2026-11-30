@@ -22,6 +22,23 @@ namespace DS3ConnectionInfo
         private P2PSessionState_t sessionState;
         private DateTime? missingSince;
         internal bool LogMissing => missingSince.HasValue;
+        private readonly object networkGate = new object();
+        private readonly Dictionary<string, string> observedAddresses = new Dictionary<string, string>();
+        private ETWPingMonitor.LogPingStats completedPing;
+        internal Dictionary<string, string> LogAddresses()
+        {
+            lock (networkGate) return new Dictionary<string, string>(observedAddresses);
+        }
+        internal ETWPingMonitor.LogPingStats LogPingStats()
+        {
+            var result = completedPing;
+            if (NetId != 0) result.Merge(ETWPingMonitor.GetLogStats(NetId));
+            return result;
+        }
+        private static bool IsPrivateAddress(byte[] ip) =>
+            ip[0] == 10 || ip[0] == 127 || (ip[0] == 192 && ip[1] == 168) ||
+            (ip[0] == 172 && ip[1] >= 16 && ip[1] <= 31) ||
+            (ip[0] == 169 && ip[1] == 254);
         private ulong? licenseOwner;
         // Callbacks and player polling run on the WPF dispatcher thread.
         private static readonly Dictionary<CSteamID, KeyValuePair<DateTime, ulong>> pendingOwners =
@@ -65,6 +82,8 @@ namespace DS3ConnectionInfo
         public int? Vigor => Attributes?.Vigor;
         public int? Attunement => Attributes?.Attunement;
         public int? Endurance => Attributes?.Endurance;
+        public int? Vitality => Attributes?.Vitality;
+        public int? Luck => Attributes?.Luck;
         public int? Strength => Attributes?.Strength;
         public int? Dexterity => Attributes?.Dexterity;
         public int? Intelligence => Attributes?.Intelligence;
@@ -143,25 +162,49 @@ namespace DS3ConnectionInfo
 
         private void UpdateNetInfo(P2PSessionState_t session)
         {
-            bool endpointChanged = sessionState.m_nRemoteIP != session.m_nRemoteIP || sessionState.m_nRemotePort != session.m_nRemotePort;
+            bool endpointChanged = sessionState.m_nRemoteIP != session.m_nRemoteIP ||
+                sessionState.m_nRemotePort != session.m_nRemotePort;
+            bool modeChanged = sessionState.m_bUsingRelay != session.m_bUsingRelay;
             sessionState = session;
-
             if (endpointChanged)
             {
-                // If IP/port changed for whatever reason
-                ETWPingMonitor.Unregister(NetId);
-
-                Region = "...";
-
-                byte[] ipBytes = BitConverter.GetBytes(sessionState.m_nRemoteIP).Reverse().ToArray();
-                NetId = (ulong)sessionState.m_nRemotePort << 32 | BitConverter.ToUInt32(ipBytes, 0);
-                ETWPingMonitor.Register(NetId);
-
-                if (session.m_bUsingRelay == 0)
-                    IpLocationAPI.GetLocationAsync(new IPAddress(ipBytes).ToString(), r => Region = r);
-                else
-                    Region = "[STEAM RELAY]";
+                if (NetId != 0)
+                {
+                    completedPing.Merge(ETWPingMonitor.GetLogStats(NetId));
+                    ETWPingMonitor.Unregister(NetId);
+                }
+                byte[] ipBytes = BitConverter.GetBytes(session.m_nRemoteIP).Reverse().ToArray();
+                NetId = session.m_nRemoteIP == 0 ? 0 :
+                    (ulong)session.m_nRemotePort << 32 | BitConverter.ToUInt32(ipBytes, 0);
+                if (NetId != 0) ETWPingMonitor.Register(NetId);
             }
+            if (!endpointChanged && !modeChanged) return;
+            if (session.m_nRemoteIP == 0) { Region = null; return; }
+            string address = LogRemoteAddress;
+            bool relay = LogUsingRelay;
+            string label = relay ? "Steam中继" : IsPrivateAddress(IPAddress.Parse(address).GetAddressBytes()) ? "私有地址" : null;
+            string key = address + (relay ? " [relay]" : "");
+            bool query = false;
+            lock (networkGate)
+            {
+                if (!observedAddresses.ContainsKey(key))
+                {
+                    observedAddresses.Add(key, label);
+                    query = label == null;
+                }
+                string known = observedAddresses[key];
+                Region = relay ? "[STEAM RELAY]" : known ?? "...";
+            }
+            if (query)
+                IpLocationAPI.GetLocationAsync(address, result =>
+                {
+                    lock (networkGate)
+                    {
+                        observedAddresses[key] = result;
+                        if (LogRemoteAddress == address && !LogUsingRelay) Region = result;
+                    }
+                    ConnectionLog.NetworkChanged();
+                });
         }
 
         public static IEnumerable<Player> ActivePlayers()
@@ -236,7 +279,7 @@ namespace DS3ConnectionInfo
                 var player = pair.Value;
                 if (!player.missingSince.HasValue) player.missingSince = now;
                 if (now - player.missingSince.Value < TimeSpan.FromSeconds(1)) continue;
-                ConnectionLog.Depart(pair.Key.m_SteamID);
+                ConnectionLog.Depart(player, player.missingSince.Value.ToLocalTime());
                 ETWPingMonitor.Unregister(player.NetId);
                 activePlayers.Remove(pair.Key);
                 pendingOwners.Remove(pair.Key);
