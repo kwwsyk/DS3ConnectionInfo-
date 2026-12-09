@@ -49,6 +49,29 @@ internal static class Program
         memory[0x5044] = stats;
         memory[0x70D8] = BitConverter.GetBytes(hp).Concat(BitConverter.GetBytes(maximum)).ToArray();
     }
+    private static void LogIpPrivacy()
+    {
+        var type = typeof(Player).Assembly.GetType("DS3ConnectionInfo.ConnectionLog");
+        var enabled = type.GetMethod("IsIpLoggingEnabled", BindingFlags.Static | BindingFlags.NonPublic);
+        var format = type.GetMethod("FormatLocations", BindingFlags.Static | BindingFlags.NonPublic);
+        Check(!(bool)enabled.Invoke(null, new object[] { null }) &&
+            !(bool)enabled.Invoke(null, new object[] { "0" }) &&
+            !(bool)enabled.Invoke(null, new object[] { "unexpected" }) &&
+            (bool)enabled.Invoke(null, new object[] { "1" }), "raw IP logging requires explicit opt-in");
+        var addresses = new Dictionary<string, string> {
+            { "203.0.113.1", "Example Region" },
+            { "203.0.113.2", "Example Region" },
+            { "192.0.2.1", "WEB ERROR: http://192.0.2.1/" },
+            { "192.0.2.2 [relay]", "Steam中继" }
+        };
+        string normal = (string)format.Invoke(null, new object[] { addresses, false });
+        Check(normal.Trim() == "出现过的地区：Example Region", "default log contains deduplicated region only");
+        string full = (string)format.Invoke(null, new object[] { addresses, true });
+        Check(full.Contains("203.0.113.1（Example Region）") &&
+            full.Contains("192.0.2.1（地区未知）") &&
+            !full.Contains("http://"), "opt-in logs endpoints without leaking error messages");
+    }
+
     private static void GameLifecycle()
     {
         var type = typeof(DS3Interop);
@@ -329,7 +352,7 @@ internal static class Program
             if(args.Length==2 && args[0]=="--save-language") { UiText.Current.SelectLanguage(args[1]);Settings.Default.Save();return 0; }
             if(args.Length==2 && args[0]=="--check-language") {Check(UiText.Current.Language==args[1],"saved language restored in a new process");return 0;}
             if(args.Contains("--live")) {Live();return 0;}
-            GameLifecycle();Attributes();Migration();StalePlayers();ColumnLayout(args[0]);
+            LogIpPrivacy();GameLifecycle();Attributes();Migration();StalePlayers();ColumnLayout(args[0]);
             if(args.Length>1) {Render(args[1]);Languages(Path.GetDirectoryName(args[1]));FieldOptions(args[0],Path.GetDirectoryName(args[1]));}
             Console.WriteLine(count+" checks passed");return 0;
         }
