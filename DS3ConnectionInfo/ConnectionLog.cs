@@ -43,7 +43,7 @@ namespace DS3ConnectionInfo
         private static Period current;
         private static bool joining, dirty, urgent, useFallback, finished;
         private static int nonePolls;
-        private static readonly bool FullAddress = Environment.GetEnvironmentVariable("DS3_LOG_FULL_IP") != "0";
+        private static readonly bool FullAddress = IsIpLoggingEnabled(Environment.GetEnvironmentVariable("DS3_LOG_FULL_IP"));
         private static DateTime lastSave, retryAfter;
         private static DateTime day = DateTime.Today;
         private static readonly HashSet<DateTime> Days = new HashSet<DateTime>();
@@ -241,11 +241,37 @@ namespace DS3ConnectionInfo
         }
         private static void Field(StringBuilder b, string key, string value)
         { if (Valid(value) != null) b.AppendLine(key + "：" + value); }
-        private static string FormatAddress(string key)
+        internal static bool IsIpLoggingEnabled(string value) => value == "1";
+
+        private static string LocationLabel(string value)
         {
-            if (FullAddress) return key;
-            int dot = key.LastIndexOf('.');
-            return dot >= 0 ? key.Substring(0, dot + 1) + "x" + (key.EndsWith(" [relay]") ? " [relay]" : "") : "[masked]";
+            value = Valid(value);
+            if (value == null) return null;
+            // Error messages may contain request URLs or IP addresses; never persist them.
+            string[] errors = { "WEB ERROR:", "GEOLOCATION FAIL:", "HTTP ERROR", "网络错误：", "地区查询失败：", "HTTP 错误" };
+            if (errors.Any(prefix => value.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))) return null;
+            if (System.Text.RegularExpressions.Regex.IsMatch(value, @"\b(?:[0-9]{1,3}\.){3}[0-9]{1,3}\b")) return null;
+            return value;
+        }
+
+        internal static string FormatLocations(Dictionary<string, string> addresses, bool includeIp)
+        {
+            if (addresses.Count == 0) return "";
+            var b = new StringBuilder();
+            if (includeIp)
+            {
+                b.AppendLine("出现过的IP及地区：");
+                foreach (var address in addresses)
+                    b.AppendLine("  " + address.Key + "（" + (LocationLabel(address.Value) ?? "地区未知") + "）");
+            }
+            else
+            {
+                var regions = addresses.Values.Select(LocationLabel)
+                    .Where(value => value != null && value != "私有地址" && value != "Steam中继")
+                    .Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+                b.AppendLine("出现过的地区：" + (regions.Length == 0 ? "未知" : string.Join("、", regions)));
+            }
+            return b.ToString();
         }
         private static string FormatPing(ETWPingMonitor.LogPingStats p)
         {
@@ -295,13 +321,7 @@ namespace DS3ConnectionInfo
                         Field(b, "连接方式", string.Join("、", r.Modes));
                         if (r.PingStats.Count > 0) Field(b, "延迟统计", FormatPing(r.PingStats));
                         if (r.Continuation || r.LeftWorld.HasValue) Field(b, "网络统计范围", "同一P2P连接累计观测");
-                        var addresses = r.Source.LogAddresses();
-                        if (addresses.Count > 0)
-                        {
-                            b.AppendLine("出现过的IP及地区：");
-                            foreach (var address in addresses)
-                                b.AppendLine("  " + FormatAddress(address.Key) + "（" + (Valid(address.Value) ?? "地区未知") + "）");
-                        }
+                        b.Append(FormatLocations(r.Source.LogAddresses(), FullAddress));
                     }
                     b.AppendLine();
                 }
