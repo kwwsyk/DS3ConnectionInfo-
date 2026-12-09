@@ -32,6 +32,8 @@ namespace DS3ConnectionInfo
         private DispatcherTimer gameStartTimer, updateTimer, pingFilterTimer;
         private ObservableCollection<Player> playerData;
         private OverlayWindow overlay;
+        private Callback<ValidateAuthTicketResponse_t> authCallback;
+        private bool steamInitialized, closing;
         //private StreamWriter logWriter;
 
         private bool reoSpamming = false;
@@ -138,8 +140,27 @@ namespace DS3ConnectionInfo
 
         private void UpdateTimer_Tick(object sender, EventArgs e)
         {
+            if (closing || !steamInitialized) return;
+            if (DS3Interop.HasGameExited()) { CloseAfterGameExit(); return; }
+            try { UpdateConnectedGame(); }
+            catch (Exception error) when (DS3Interop.IsMemoryUnavailable(error))
+            {
+                if (DS3Interop.HasGameExited()) CloseAfterGameExit();
+                else Debug.WriteLine("Game memory temporarily unavailable: " + error.Message);
+            }
+        }
+
+        private void UpdateConnectedGame()
+        {
+            DS3Interop.NetStatus status;
+            bool stateReady = DS3Interop.TryGetNetworkState(out status);
+            if (DS3Interop.HasGameExited()) { CloseAfterGameExit(); return; }
+            ConnectionLog.SampleWorld(stateReady ? (DS3Interop.NetStatus?)status : null);
+            SteamAPI.RunCallbacks();
             Player.UpdatePlayerList();
             Player.UpdateInGameInfo();
+            foreach (Player player in Player.ActivePlayers()) ConnectionLog.Observe(player);
+            ConnectionLog.EndPoll();
             playerData.Clear();
 
             foreach (Player p in Player.ActivePlayers().OrderBy(p => p.TeamAlliegance))
@@ -164,7 +185,8 @@ namespace DS3ConnectionInfo
             // Queue position update after the overlay has re-rendered
             Dispatcher.BeginInvoke(DispatcherPriority.ContextIdle, new Action(overlay.UpdatePosition));
 
-            DS3Interop.NetStatus status = DS3Interop.GetNetworkState();
+            if (DS3Interop.HasGameExited()) { CloseAfterGameExit(); return; }
+            if (!stateReady) { if (pingFilterTimer.IsEnabled) pingCheked = false; pingFilterTimer.Stop(); return; }
             if (reoSpamming && !Settings.Default.SpamRedEyeOrb)
             {
                 reoSpamming = false;
@@ -202,6 +224,26 @@ namespace DS3ConnectionInfo
 
         private void PingFilterTimer_Tick(object sender, EventArgs e)
         {
+            if (closing || !steamInitialized) return;
+            if (DS3Interop.HasGameExited()) { CloseAfterGameExit(); return; }
+            DS3Interop.NetStatus status;
+            if (!DS3Interop.TryGetNetworkState(out status) || status != DS3Interop.NetStatus.Client)
+            {
+                pingFilterTimer.Stop();
+                pingCheked = false;
+                if (DS3Interop.HasGameExited()) CloseAfterGameExit();
+                return;
+            }
+            try { CheckPingFilter(); }
+            catch (Exception error) when (DS3Interop.IsMemoryUnavailable(error))
+            {
+                pingFilterTimer.Stop();
+                if (DS3Interop.HasGameExited()) CloseAfterGameExit();
+            }
+        }
+
+        private void CheckPingFilter()
+        {
             double sumPing = 0;  int n = 0;
             bool absPingRespected = true;
             foreach (Player p in Player.ActivePlayers())
@@ -235,62 +277,103 @@ namespace DS3ConnectionInfo
 
         private void MainWindow_Closed(object sender, EventArgs e)
         {
-            UiText.Current.PropertyChanged -= LanguageChanged;
-            if (startServices) Settings.Default.Save();
+            closing = true;
             gameStartTimer.Stop();
             updateTimer.Stop();
             pingFilterTimer.Stop();
-            overlay.Close();
-            if (startServices)
+            UiText.Current.PropertyChanged -= LanguageChanged;
+            if (startServices && DS3Interop.Process != null)
+                DS3Interop.Process.Exited -= DarkSouls_HasExited;
+            try
             {
-                HotkeyManager.Disable();
-                ETWPingMonitor.Stop();
+                StopSteam();
+                if (startServices) Settings.Default.Save();
+            }
+            finally
+            {
+                overlay.Close();
+                if (startServices)
+                {
+                    HotkeyManager.Disable();
+                    try { ETWPingMonitor.Stop(); }
+                    finally { DS3Interop.Detach(); }
+                }
             }
         }
 
         private void GameStartTimer_Tick(object sender, EventArgs e)
-        {   // Wait for both process attach & main window existing
-            if (DS3Interop.TryAttach() && DS3Interop.FindWindow())
+        {
+            if (closing || steamInitialized) return;
+            DS3Interop.NetStatus initialStatus;
+            try
             {
-                DS3Interop.Process.EnableRaisingEvents = true;
-                DS3Interop.Process.Exited += DarkSouls_HasExited;
-                labelGameState.Content = UiText.Current["Running"];
-                labelGameState.Foreground = Brushes.LawnGreen;
-
-                File.WriteAllText("steam_appid.txt", "374320");
-                if (!SteamAPI.Init())
-                {
-                    MessageBox.Show(UiText.Current["SteamInit"], UiText.Current["SteamError"], MessageBoxButton.OK, MessageBoxImage.Error);
-                    Close();
-                }
-
-                if (Settings.Default.UseHotkeys && !HotkeyManager.Enable())
-                    MessageBox.Show(UiText.Current["KeyboardInit"], UiText.Current["WindowsError"], MessageBoxButton.OK, MessageBoxImage.Error);
-
-                if (!overlay.InstallMsgHook())
-                    MessageBox.Show(UiText.Current["OverlayInit"], UiText.Current["WindowsError"], MessageBoxButton.OK, MessageBoxImage.Error);
-
-                overlay.UpdateVisibility();
-                if (swBorderless.IsOn ^ DS3Interop.Borderless)
-                    DS3Interop.MakeBorderless(swBorderless.IsOn);
-
-                HotkeyManager.AddHotkey(DS3Interop.WinHandle, () => Settings.Default.BorderlessHotkey, () => swBorderless.IsOn ^= true);
-                HotkeyManager.AddHotkey(DS3Interop.WinHandle, () => Settings.Default.OverlayHotkey, () => swOverlay.IsOn ^= true);
-                HotkeyManager.AddHotkey(DS3Interop.WinHandle, () => Settings.Default.PingFilterHotkey, () => Settings.Default.UsePingFilter ^= true);
-                HotkeyManager.AddHotkey(DS3Interop.WinHandle, () => Settings.Default.REOHotkey, () => OnlineHotkey(11));
-                HotkeyManager.AddHotkey(DS3Interop.WinHandle, () => Settings.Default.RSDHotkey, () => OnlineHotkey(10));
-                HotkeyManager.AddHotkey(DS3Interop.WinHandle, () => Settings.Default.WSDHotkey, () => OnlineHotkey(4));
-                HotkeyManager.AddHotkey(DS3Interop.WinHandle, () => Settings.Default.LeaveSessionHotkey, () => DS3Interop.LeaveSession());
-
-                ETWPingMonitor.Start();
-                updateTimer.Start();
-                gameStartTimer.Stop();
+                if (!DS3Interop.TryAttach() || !DS3Interop.FindWindow() ||
+                    !DS3Interop.TryGetNetworkState(out initialStatus)) return;
             }
+            catch (Exception error) when (DS3Interop.IsMemoryUnavailable(error))
+            {
+                if (DS3Interop.HasGameExited()) DS3Interop.Detach();
+                return;
+            }
+            // The window may exist long before SprjSessionManager is initialized.
+            gameStartTimer.Stop();
+            DS3Interop.Process.Exited += DarkSouls_HasExited;
+            try { DS3Interop.Process.EnableRaisingEvents = true; }
+            catch (InvalidOperationException) { CloseAfterGameExit(); return; }
+            catch (System.ComponentModel.Win32Exception) when (DS3Interop.HasGameExited()) { CloseAfterGameExit(); return; }
+            if (DS3Interop.HasGameExited()) { CloseAfterGameExit(); return; }
+            labelGameState.Content = UiText.Current["Running"];
+            labelGameState.Foreground = Brushes.LawnGreen;
+
+            File.WriteAllText("steam_appid.txt", "374320");
+            if (!SteamAPI.Init())
+            {
+                MessageBox.Show(UiText.Current["SteamInit"], UiText.Current["SteamError"], MessageBoxButton.OK, MessageBoxImage.Error);
+                Close();
+                return;
+            }
+            steamInitialized = true;
+            Player.ResetAuthInfo();
+            authCallback = Callback<ValidateAuthTicketResponse_t>.Create(Player.OnAuthTicketResponse);
+
+            if (Settings.Default.UseHotkeys && !HotkeyManager.Enable())
+                MessageBox.Show(UiText.Current["KeyboardInit"], UiText.Current["WindowsError"], MessageBoxButton.OK, MessageBoxImage.Error);
+
+            if (closing || DS3Interop.HasGameExited()) { CloseAfterGameExit(); return; }
+            if (!overlay.InstallMsgHook())
+                MessageBox.Show(UiText.Current["OverlayInit"], UiText.Current["WindowsError"], MessageBoxButton.OK, MessageBoxImage.Error);
+
+            if (closing || DS3Interop.HasGameExited()) { CloseAfterGameExit(); return; }
+            overlay.UpdateVisibility();
+            if (swBorderless.IsOn ^ DS3Interop.Borderless)
+                DS3Interop.MakeBorderless(swBorderless.IsOn);
+
+            HotkeyManager.AddHotkey(DS3Interop.WinHandle, () => Settings.Default.BorderlessHotkey, () => swBorderless.IsOn ^= true);
+            HotkeyManager.AddHotkey(DS3Interop.WinHandle, () => Settings.Default.OverlayHotkey, () => swOverlay.IsOn ^= true);
+            HotkeyManager.AddHotkey(DS3Interop.WinHandle, () => Settings.Default.PingFilterHotkey, () => Settings.Default.UsePingFilter ^= true);
+            HotkeyManager.AddHotkey(DS3Interop.WinHandle, () => Settings.Default.REOHotkey, () => OnlineHotkey(11));
+            HotkeyManager.AddHotkey(DS3Interop.WinHandle, () => Settings.Default.RSDHotkey, () => OnlineHotkey(10));
+            HotkeyManager.AddHotkey(DS3Interop.WinHandle, () => Settings.Default.WSDHotkey, () => OnlineHotkey(4));
+            HotkeyManager.AddHotkey(DS3Interop.WinHandle, () => Settings.Default.LeaveSessionHotkey, () => SafeLeaveSession());
+
+            if (DS3Interop.HasGameExited()) { CloseAfterGameExit(); return; }
+            ETWPingMonitor.Start();
+            updateTimer.Start();
         }
 
         private void OnlineHotkey(int effect)
         {
+            if (closing || !steamInitialized || DS3Interop.HasGameExited()) return;
             if (DS3Interop.InLoadingScreen()) return;
+            try { ApplyOnlineHotkey(effect); }
+            catch (Exception error) when (DS3Interop.IsMemoryUnavailable(error))
+            {
+                if (DS3Interop.HasGameExited()) CloseAfterGameExit();
+            }
+        }
+
+        private void ApplyOnlineHotkey(int effect)
+        {
             if (effect == 11 && Settings.Default.SpamRedEyeOrb)
             {
                 reoSpamming ^= true;
@@ -301,14 +384,48 @@ namespace DS3ConnectionInfo
             else DS3Interop.ApplyEffect(effect);
         }
 
+        private void SafeLeaveSession()
+        {
+            if (closing || !steamInitialized || DS3Interop.HasGameExited()) return;
+            DS3Interop.NetStatus status;
+            if (!DS3Interop.TryGetNetworkState(out status)) return;
+            try { DS3Interop.LeaveSession(); }
+            catch (Exception error) when (DS3Interop.IsMemoryUnavailable(error))
+            {
+                if (DS3Interop.HasGameExited()) CloseAfterGameExit();
+            }
+        }
+
+        private void StopSteam()
+        {
+            if (steamInitialized) ConnectionLog.Finish();
+            if (authCallback != null)
+            {
+                authCallback.Dispose();
+                authCallback = null;
+            }
+            Player.ResetAuthInfo();
+            if (steamInitialized)
+            {
+                steamInitialized = false;
+                SteamAPI.Shutdown();
+            }
+        }
+
+        private void CloseAfterGameExit()
+        {
+            if (closing) return;
+            closing = true;
+            gameStartTimer.Stop();
+            updateTimer.Stop();
+            pingFilterTimer.Stop();
+            Close(); // Closed handler performs final log save and resource cleanup once.
+        }
+
         private void DarkSouls_HasExited(object sender, EventArgs e)
         {
-            this.Invoke(() =>
-            {
-                updateTimer.Stop();
-                SteamAPI.Shutdown();
-                Close();
-            });
+            if (!Dispatcher.HasShutdownStarted)
+                Dispatcher.BeginInvoke(DispatcherPriority.Send, new Action(CloseAfterGameExit));
         }
 
         private void btnFont_Click(object sender, RoutedEventArgs e)

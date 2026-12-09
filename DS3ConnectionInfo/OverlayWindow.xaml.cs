@@ -17,6 +17,7 @@ namespace DS3ConnectionInfo
         private User32.WinEventDelegate locEvtHook, focusEvtHook;
         private IntPtr hLocHook, hFocusHook;
         bool isDragging = false;
+        private bool closed;
 
         private DispatcherTimer headerUpdateTimer;
 
@@ -60,7 +61,8 @@ namespace DS3ConnectionInfo
         }
         public void UpdateVisibility()
         {
-            if (!DS3Interop.Attached)
+            if (closed) return;
+            if (!DS3Interop.Attached || DS3Interop.HasGameExited() || DS3Interop.WinHandle == IntPtr.Zero)
             {
                 Hide();
                 return;
@@ -117,7 +119,7 @@ namespace DS3ConnectionInfo
             if (psc != null)
             {
                 double dpi = psc.CompositionTarget.TransformToDevice.M11;
-                User32.GetWindowRect(DS3Interop.WinHandle, out RECT targetRect);
+                if (!User32.GetWindowRect(DS3Interop.WinHandle, out RECT targetRect)) return Rect.Empty;
 
                 Rect wpfRect = new Rect(targetRect.x1 / dpi, targetRect.y1 / dpi,
                     (targetRect.x2 - targetRect.x1) / dpi, (targetRect.y2 - targetRect.y1) / dpi);
@@ -130,7 +132,7 @@ namespace DS3ConnectionInfo
 
         public void UpdatePosition()
         {
-            if (!DS3Interop.Attached || !IsVisible) return;
+            if (closed || !DS3Interop.Attached || DS3Interop.HasGameExited() || !IsVisible) return;
             if (!isDragging)
             {
                 Rect wpfRect = GetDS3WPFRect();
@@ -167,6 +169,7 @@ namespace DS3ConnectionInfo
 
         private void Window_Closed(object sender, EventArgs e)
         {
+            closed = true;
             headerUpdateTimer.Stop();
             User32.UnhookWinEvent(hLocHook);
             User32.UnhookWinEvent(hFocusHook);

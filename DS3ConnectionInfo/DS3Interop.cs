@@ -130,7 +130,39 @@ namespace DS3ConnectionInfo
         /// DS3.exe Base Address
         /// </summary>
         // DS3 1.15.2 offsets, verified against the locally working executable.
-        public static long MainModuleBase => Process.MainModule.BaseAddress.ToInt64();
+        private static long mainModuleBase;
+        public static long MainModuleBase
+        {
+            get
+            {
+                if (!Attached || Process == null)
+                    throw new UnauthorizedAccessException("Game process not attached");
+                if (mainModuleBase == 0)
+                    mainModuleBase = Process.MainModule.BaseAddress.ToInt64();
+                return mainModuleBase;
+            }
+        }
+
+        internal static bool HasGameExited()
+        {
+            var process = Process;
+            if (process == null || !Attached) return true;
+            try { return process.HasExited; }
+            catch (InvalidOperationException) { return true; }
+            catch (System.ComponentModel.Win32Exception) { return false; }
+        }
+
+        internal static bool IsMemoryUnavailable(Exception error)
+        {
+            if (error is UnauthorizedAccessException)
+                return error.Message == "ReadProcessMemory Failed" ||
+                    error.Message == "WriteProcessMemory Failed" ||
+                    error.Message == "Game process not attached" ||
+                    error.Message == "Null pointer in memory chain";
+            var win32 = error as System.ComponentModel.Win32Exception;
+            return win32 != null && (win32.NativeErrorCode == 299 || win32.NativeErrorCode == 6 ||
+                win32.NativeErrorCode == 5 || win32.NativeErrorCode == 87 || win32.NativeErrorCode == 998);
+        }
 
         /// <summary>
         /// Apply Effect script x86_64
@@ -162,6 +194,7 @@ namespace DS3ConnectionInfo
 
         public static bool FindWindow()
         {
+            WinHandle = IntPtr.Zero;
             do
             {
                 WinHandle = User32.FindWindowEx(IntPtr.Zero, WinHandle, null, "DARK SOULS III");
@@ -199,15 +232,22 @@ namespace DS3ConnectionInfo
 
         public static bool TryAttach()
         {
-            if (Attached) return true;
+            if (Attached && !HasGameExited()) return true;
+            if (Attached || Process != null) Detach();
 
             Process[] pArr = Process.GetProcessesByName("DarkSoulsIII");
             if (pArr.Length == 0) return false;
 
             Process = pArr[0];
-            ProcHandle = Kernel32.OpenProcess(ProcessAccessFlags.AllAccess, false, Process.Id);
-            if (ProcHandle == IntPtr.Zero) Detach();
-            return ProcHandle != IntPtr.Zero;
+            for (int i = 1; i < pArr.Length; i++) pArr[i].Dispose();
+            try
+            {
+                ProcHandle = Kernel32.OpenProcess(ProcessAccessFlags.AllAccess, false, Process.Id);
+                if (ProcHandle == IntPtr.Zero || HasGameExited()) { Detach(); return false; }
+                return true;
+            }
+            catch (InvalidOperationException) { Detach(); return false; }
+            catch (System.ComponentModel.Win32Exception) { Detach(); return false; }
         }
 
         /// <summary>
@@ -221,8 +261,10 @@ namespace DS3ConnectionInfo
                 Process = null;
             }
 
-            Kernel32.CloseHandle(ProcHandle);
+            if (ProcHandle != IntPtr.Zero) Kernel32.CloseHandle(ProcHandle);
             ProcHandle = IntPtr.Zero;
+            mainModuleBase = 0;
+            Borderless = false;
             WinHandle = IntPtr.Zero;
             WinThread = 0;
         }
@@ -319,7 +361,25 @@ namespace DS3ConnectionInfo
 
         public static NetStatus GetNetworkState()
         {
-            return MemoryManager.ReadGenericPtr<NetStatus>(ProcHandle, SprjSession, 0x16C);
+            // Do not dereference address zero if the session manager is not constructed yet.
+            long manager = MemoryManager.ReadGeneric<long>(ProcHandle, SprjSession);
+            if (manager == 0) throw new UnauthorizedAccessException("Null pointer in memory chain");
+            return MemoryManager.ReadGeneric<NetStatus>(ProcHandle, manager + 0x16C);
+        }
+
+        internal static bool TryGetNetworkState(out NetStatus status)
+        {
+            status = NetStatus.None;
+            if (HasGameExited()) return false;
+            try
+            {
+                var value = GetNetworkState();
+                if (!Enum.IsDefined(typeof(NetStatus), value)) return false;
+                if (HasGameExited()) return false;
+                status = value;
+                return true;
+            }
+            catch (Exception error) when (IsMemoryUnavailable(error)) { return false; }
         }
 
         public static bool InLoadingScreen()

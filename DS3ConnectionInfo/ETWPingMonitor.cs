@@ -15,8 +15,37 @@ namespace DS3ConnectionInfo
     {
         public const int N_SAMPLES = 10;
 
+        internal struct LogPingStats
+        {
+            internal long Count;
+            internal double Sum, Min, Max;
+            internal void Add(double value)
+            {
+                if (value < 0 || double.IsNaN(value) || double.IsInfinity(value)) return;
+                if (Count == 0) Min = Max = value;
+                else { Min = Math.Min(Min, value); Max = Math.Max(Max, value); }
+                Count++; Sum += value;
+            }
+            internal void Merge(LogPingStats other)
+            {
+                if (other.Count == 0) return;
+                if (Count == 0) { this = other; return; }
+                Count += other.Count; Sum += other.Sum;
+                Min = Math.Min(Min, other.Min); Max = Math.Max(Max, other.Max);
+            }
+        }
+        internal static LogPingStats GetLogStats(ulong netId)
+        {
+            lock (lockObj)
+            {
+                PingInfo info;
+                return pings.TryGetValue(netId, out info) ? info.LogStats : default(LogPingStats);
+            }
+        }
+
         private class PingInfo
         {
+            internal LogPingStats LogStats;
             public double tFirstSend = -1; // Timestamp of first sent STUN packet
             public double tStunSent = -1; // Timestamp of last sent STUN packet
             public double tLastStunRecv = -1; // Timestamp of last recv STUN packet
@@ -208,6 +237,7 @@ namespace DS3ConnectionInfo
                             pi.tLastStunRecv = packet.TimeStampRelativeMSec;
                             pi.ping = packet.TimeStampRelativeMSec - pi.tStunSent;
 
+                            pi.LogStats.Add(pi.ping);
                             pi.pingSamples[pi.cnt++ % N_SAMPLES] = pi.ping;
                             if (pi.cnt >= N_SAMPLES)
                             {   // After N_SAMPLES measurements, compute average ping and jitter

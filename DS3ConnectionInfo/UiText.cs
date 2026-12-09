@@ -163,6 +163,16 @@ namespace DS3ConnectionInfo
             { "Description16", new[] { "Dexterity: locally synchronized character data.", "敏捷：读取本地同步的角色数据。" } },
             { "Description17", new[] { "Intelligence: locally synchronized character data.", "智力：读取本地同步的角色数据。" } },
             { "Description18", new[] { "Faith: locally synchronized character data.", "信仰：读取本地同步的角色数据。" } },
+            { "SharedGame", new[] { "Family Sharing", "家庭共享" } },
+            { "DS3Hours", new[] { "DS3 Playtime", "魂3游戏时长" } },
+            { "SharingYes", new[] { "Yes", "是" } },
+            { "SharingNo", new[] { "No", "否" } },
+            { "Description20", new[] { "Family sharing status from successful Steamworks auth callbacks. ? means no valid result yet. No API key required.", "通过成功的 Steamworks 身份认证回调判断家庭共享。? 表示尚无有效结果；无需 API Key。" } },
+            { "Vitality", new[] { "Vitality", "体力" } },
+            { "Luck", new[] { "Luck", "幸运" } },
+            { "Description22", new[] { "Vitality: locally synchronized character data; unverified values may be unavailable.", "体力：本地同步角色数据，无法读取时显示 —。" } },
+            { "Description23", new[] { "Luck: locally synchronized character data; unverified values may be unavailable.", "幸运：本地同步角色数据，无法读取时显示 —。" } },
+            { "Description21", new[] { "Optional public DS3 playtime in hours. — disabled; ? unavailable.", "可选公开魂3累计游戏时长（小时）。— 未启用；? 无法获取。" } },
             { "Description19", new[] { "Current HP / effective maximum HP. Unavailable data is shown as —.", "角色当前血量 / 当前有效最大生命值；未加载时显示 —。" } },
         };
         private static readonly Dictionary<System.Windows.Media.Color?, string> chineseColors = CreateChineseColors();
